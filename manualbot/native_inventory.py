@@ -371,7 +371,8 @@ def corroborated_control_labels(objects, native, styles, decisions):
             if text == 'TAP TEMPO':
                 attached = (14 <= rect.width <= 60 and 8 <= rect.height <= 48
                             and 0 <= box.y0-rect.y1 <= 16 and abs((box.x0+box.x1-rect.x0-rect.x1)/2) <= 8
-                            and any(re.search(r'\bTAP TEMPO\b.{0,30}\bbutton\b', value, re.I) for value in words.values()))
+                            and any(re.search(r'\bTAP TEMPO\b.{0,30}\bbutton\b|\bpulsante\s+TAP TEMPO\b',
+                                              value, re.I) for value in words.values()))
             elif text in {'USB AUDIO INTERFACE', 'PC INTERFACE'}:
                 attached = (rect.width >= 100 and rect.contains(box)
                             and {'USB AUDIO INTERFACE', 'PC INTERFACE'} <= labels)
