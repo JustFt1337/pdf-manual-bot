@@ -3589,8 +3589,6 @@ async def translate(api, source, batches, idx, decisions, run_pdf, update):
 
 
 async def compare(api, source, output, regions, trial, run_pdf, update, *, round_number, cropped_batches=False):
-    review_profile = (getattr(api, 'role_profiles', None) or {}).get('vision_review')
-    review_route = {'role': 'vision_review'} if review_profile else {}
     pairs = defaultdict(list)
     figure_parts = defaultdict(list)
     for row in regions:
@@ -3726,7 +3724,7 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
                              'The link positions and target pages are verified directly from the PDF.')
                 verified_path = None
                 if getattr(api, 'source_first', False):
-                    stamp = digest([task, payload, list(images), (review_profile or api.profile).model])
+                    stamp = digest([task, payload, list(images), api.profile.model])
                     verified_path = api.checkpoints / 'verified-visual' / f'{stamp}.json'
                     if verified_path.is_file():
                         saved = json.loads(verified_path.read_text(encoding='utf-8'))
@@ -3743,7 +3741,7 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
                                 save_coverage()
                                 return
                 reply = await api.ask(stage, task, payload, lambda answer: answer, images=images, output=cap,
-                                      previous_tasks=() if verified_path is not None else (previous_task,), **review_route)
+                                      previous_tasks=() if verified_path is not None else (previous_task,))
                 accepted, problems = comparison_assessment(reply, keys)
                 reviewed_replies = [reply]
                 if problems:
@@ -3758,8 +3756,7 @@ pair, omit it after checking the listed regions. Do not drop any issue that is i
                     if not fits(api.profile, repair_task, repair, cap, len(images)):
                         repair.pop('previous_reply')
                     update(f'Уточняю ответ сверки · оригинал {before} → издание {after} · {problems[0][:125]}')
-                    corrected = await api.ask(stage, repair_task, repair, lambda answer: answer,
-                                              images=images, output=cap, **review_route)
+                    corrected = await api.ask(stage, repair_task, repair, lambda answer: answer, images=images, output=cap)
                     fixed, problems = comparison_assessment(corrected, keys)
                     if problems:
                         raise ReplyError(f'Оригинал {before} → издание {after}: ' + ' | '.join(problems[:6]))

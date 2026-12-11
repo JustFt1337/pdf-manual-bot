@@ -6,11 +6,47 @@ from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
 
 import httpx
+import pymupdf as fitz
 
 from manualbot.full_api import FullAPI, SourceFirstTransport, VisionProfile
+from manualbot.vision_png import page_image
 
 
 class SourceFirstBudgetTest(IsolatedAsyncioTestCase):
+    async def test_sol_visual_uses_terra_fallback_and_reuses_glm_cache(self):
+        legacy = VisionProfile.experimental_v2()
+        roles = VisionProfile.experimental_v2(sol_visual=True)
+        self.assertEqual(roles['vision'].model, 'gpt-6.1-sol')
+        self.assertEqual(roles['vision_legacy'], legacy['vision'])
+        self.assertEqual(roles['patch'].model, 'gpt-6.2-sol')
+        with fitz.open() as pdf:
+            images = (page_image(pdf.new_page(width=40, height=40)),)
+
+        def response(model, content):
+            return httpx.Response(200, json={'model': model, 'usage': {
+                'prompt_tokens': 20, 'completion_tokens': 10}, 'choices': [
+                {'finish_reason': 'stop', 'message': {'content': content}}]})
+
+        with TemporaryDirectory() as work:
+            cache = Path(work)
+            http = AsyncMock()
+            http.post.side_effect = [
+                response(legacy['vision'].model, '{"value": 1}'),
+                response(roles['vision'].model, '{invalid'),
+                response(roles['translation'].model, '{"value": 2}'),
+            ]
+            old = FullAPI(legacy['vision'], 'mock', http, cache, role_profiles=legacy)
+            await old.request('analysis', 'old crop', {}, bool, images=images, role='vision')
+            guard = SourceFirstTransport(cache / 'state.json', budget=None, maximum_charge=None)
+            beta = FullAPI(roles['vision'], 'mock', http, cache, role_profiles=roles,
+                           source_first=True, transport=guard)
+            self.assertEqual(await beta.ask('analysis', 'old crop', {}, lambda r: r['value'], images=images), 1)
+            self.assertEqual(http.post.await_count, 1)
+            self.assertEqual(await beta.ask('analysis', 'new crop', {}, lambda r: r['value'], images=images), 2)
+            self.assertEqual([call.kwargs['json']['model'] for call in http.post.await_args_list],
+                             [legacy['vision'].model, roles['vision'].model, roles['translation'].model])
+            self.assertEqual(beta.stats['analysis']['vision_fallbacks'], 1)
+
     async def test_source_first_revalidates_compatible_paid_cache_without_transport(self):
         roles = VisionProfile.experimental_v2()
         profile = roles['vision']

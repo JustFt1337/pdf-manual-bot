@@ -28,7 +28,7 @@ LEGACY_DEEPSEEK_CONTEXT = 128_000
 SOL_BASE_URL = 'https://www.ai-funpay.ru/v1'
 SOL_MODEL = 'gpt-6-2-sol'
 OPUS_MODEL = 'claude-opus-5-5'
-GEMINI_VISION_MODEL = 'gemini-3.1-pro-preview'
+SOL_VISION_MODEL = 'gpt-6.1-sol'
 V2_MODELS = {'vision': 'glm-5.3-flash', 'translation': 'gpt-6.1-terra', 'patch': 'gpt-6.2-sol'}
 RECONNECT_DELAYS = (2, 5)
 RECONNECT_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
@@ -59,19 +59,19 @@ class VisionProfile:
         return cls(SOL_BASE_URL, OPUS_MODEL, 128_000, MAX_OUTPUT_TOKENS, 4, 4096)
 
     @classmethod
-    def experimental_v2(cls, *, paired_vision=False):
+    def experimental_v2(cls, *, sol_visual=False):
         roles = {role: cls(SOL_BASE_URL, model, 128_000, MAX_OUTPUT_TOKENS, 5, 8192,
                            'max_tokens' if role == 'vision' else 'max_completion_tokens')
                  for role, model in V2_MODELS.items()}
-        if paired_vision:
-            roles.update(vision_legacy=roles['vision'], vision=roles['translation'],
-                         vision_review=cls(SOL_BASE_URL, GEMINI_VISION_MODEL, 128_000,
-                                           MAX_OUTPUT_TOKENS, 5, 8192, 'max_completion_tokens'))
+        if sol_visual:
+            roles.update(vision_legacy=roles['vision'],
+                         vision=cls(SOL_BASE_URL, SOL_VISION_MODEL, 128_000,
+                                    MAX_OUTPUT_TOKENS, 5, 8192, 'max_completion_tokens'))
         return roles
 
     @property
     def v2_gateway(self):
-        return self.base_url == SOL_BASE_URL and (self.model in V2_MODELS.values() or self.model == GEMINI_VISION_MODEL)
+        return self.base_url == SOL_BASE_URL and (self.model in V2_MODELS.values() or self.model == SOL_VISION_MODEL)
 
     @property
     def experimental_opus_gateway(self):
@@ -245,10 +245,9 @@ class FullAPI:
         if not self.role_profiles or role not in (None, 'vision'):
             return await self.request(*args, role=role, cache_only=cache_only, **kwargs)
 
-        paired = 'vision_review' in self.role_profiles
-        fallback = 'vision_review' if paired else 'translation'
         # A legacy answer is reused only with the same request and active validation.
-        routes = ('vision', fallback, 'vision_legacy') if paired else ('vision', fallback)
+        routes = ('vision', 'translation', 'vision_legacy') if 'vision_legacy' in self.role_profiles else (
+            'vision', 'translation')
         for route in routes:
             try:
                 return await self.request(*args, role=route, cache_only=True, **kwargs)
@@ -260,11 +259,11 @@ class FullAPI:
             try:
                 return await self.request(*args, role='vision', **kwargs)
             except ReplyError:
-                if not self.source_first or not kwargs.get('images') or fallback not in self.role_profiles:
+                if not self.source_first or not kwargs.get('images') or 'translation' not in self.role_profiles:
                     raise
                 if self.on_retry:
                     self.on_retry('Визуальный ответ не прошёл проверку. Повтор через '
-                                  + self.role_profiles[fallback].model + '.')
+                                  + self.role_profiles['translation'].model + '.')
             except TemporaryAPIError as exc:
                 if exc.status == 429 or self.source_first:
                     raise
@@ -273,7 +272,7 @@ class FullAPI:
                     self.on_retry('GLM недоступна после повторов. Для оставшихся запросов анализа используется Terra.')
         stats = self.stats[stage]
         stats['vision_fallbacks'] = stats.get('vision_fallbacks', 0) + 1
-        return await self.request(*args, role=fallback, **kwargs)
+        return await self.request(*args, role='translation', **kwargs)
 
     async def request(self, stage, task, packet, validate, *, images=(), output=None,
                       previous_tasks=(), previous_requests=(), corrected_for=None, retain_reply_on=(), cache_only=False,

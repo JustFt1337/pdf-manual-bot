@@ -343,8 +343,7 @@ async def run():
             if opus_key:
                 providers.append(('opus', '🧪 Эксперимент: claude-opus-5-5', VisionProfile.experimental_opus,
                                   opus_key, '_RU_OPUS.pdf'))
-            v2_profiles = VisionProfile.experimental_v2(paired_vision=isolated_test and
-                os.getenv('MANUALBOT_V2_VISION_PAIR', '').strip() == '1') if (
+            v2_profiles = VisionProfile.experimental_v2(sol_visual=isolated_test) if (
                 funpay_key and os.getenv('MANUALBOT_EXPERIMENTAL_V2', '').strip() == '1') else {}
             if v2_profiles:
                 label = 'Source-first (бета)' if isolated_test else '🧪 Эксперимент: ТЗ v2'
