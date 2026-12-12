@@ -516,7 +516,9 @@ def source_objects(source, inventory):
                 kind = 'text'
                 if (symbols or not any(c.isalnum() for c in value) or VALUE.fullmatch(value)
                         or EXACT_SPEC_VALUE.fullmatch(value)
-                        or NUMBERS.fullmatch(value) or FRACTION_VALUE.fullmatch(value)):
+                        or NUMBERS.fullmatch(value) or FRACTION_VALUE.fullmatch(value)
+                        or in_drawing and re.fullmatch(
+                            r'L[:：][+−-]\d+(?:st|nd|rd|th)[\s\x01]+R[:：][+−-]\d+(?:st|nd|rd|th)', value)):
                     kind = 'literal'
                 elif in_drawing and LABEL.fullmatch(value) and value not in AMBIGUOUS_HEADINGS:
                     kind = 'marking'

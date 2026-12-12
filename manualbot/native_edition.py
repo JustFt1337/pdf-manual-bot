@@ -241,7 +241,7 @@ def fit_preset_slot(key, text, base, slot, fonts):
     raise NativeLayoutError(f'{key}: русский текст не помещается внутри позиции пресета.')
 
 
-def fit_tight_source_lines(key, text, chars, room, fonts, accept_rows, *, minimum_points=6.8):
+def fit_tight_source_lines(key, text, chars, room, fonts, accept_rows, *, minimum_points=6.8, centered=False):
     base = chars[0]
     baselines = sorted({round(char.origin[1], 2) for char in chars})
     gaps = [b - a for a, b in zip(baselines, baselines[1:])]
@@ -270,10 +270,11 @@ def fit_tight_source_lines(key, text, chars, room, fonts, accept_rows, *, minimu
             ink = measured_line_ink(line, name, size, measure(line))
             if ink is None:
                 break
-            x = room.x0
+            x = (room.x0 + room.x1 - measure(line)) / 2 if centered else room.x0
             rect = ink + (x, y, x, y)
-            shift = max(room.y0 - rect.y0, min(0, room.y1 - rect.y1))
-            if abs(shift) > min(.6, base.size * .085):
+            shift = ((room.y0 + room.y1 - rect.y0 - rect.y1) / 2 if centered
+                     else max(room.y0 - rect.y0, min(0, room.y1 - rect.y1)))
+            if not centered and abs(shift) > min(.6, base.size * .085):
                 break
             rect += (0, shift, 0, shift)
             row = (line, y + shift, rect, None)
@@ -690,15 +691,21 @@ def fit_decorated_parts(key, char_groups, text, page, fonts, drawings, obstacles
     return placed, retained, decorations
 
 
-def fit_connector_lines(key, text, chars, page, fonts, protected):
-    source_lines = defaultdict(list)
-    for char in chars:
-        source_lines[round(char.origin[1], 2)].append(char)
+def fit_connector_lines(key, text, chars, page, fonts, protected, *, source_boxes=()):
+    if source_boxes:
+        rows = [[char for char in chars if locate(char, box)] for box in source_boxes]
+        if not all(rows) or Counter(char.key for row in rows for char in row) != Counter(char.key for char in chars):
+            return None
+    else:
+        by_baseline = defaultdict(list)
+        for char in chars:
+            by_baseline[round(char.origin[1], 2)].append(char)
+        rows = list(by_baseline.values())
     target_lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(source_lines) != len(target_lines) or len(target_lines) < 2:
+    if len(rows) != len(target_lines) or len(target_lines) < 2:
         return None
     parts = []
-    for row, text in zip(source_lines.values(), target_lines):
+    for row, text in zip(rows, target_lines):
         begin = row[0]
         name = 'PTBold' if begin.bold else 'PT'
         font = fonts[name]
@@ -721,7 +728,7 @@ def fit_connector_lines(key, text, chars, page, fonts, protected):
     return parts
 
 
-def fit_inline_artwork(key, text, chars, page, fonts, earlier):
+def fit_inline_artwork(key, text, chars, page, fonts, protected, earlier):
     from itertools import groupby
 
     marker = warning_marker(chars)
@@ -731,7 +738,7 @@ def fit_inline_artwork(key, text, chars, page, fonts, earlier):
             return None
         text, chars = text[prefix.end():], chars[1:]
     groups = [list(row) for _, row in groupby(chars, key=lambda char: round(char.origin[1], 2))]
-    if not 1 < len(groups) <= 4 or any(not c.horizontal for c in chars):
+    if not 1 <= len(groups) <= 4 or any(not c.horizontal for c in chars):
         return None
     origin = chars[0]
     shapes = [*page.cluster_drawings(), *(fitz.Rect(row['bbox']) for row in page.get_image_info())]
@@ -761,8 +768,6 @@ def fit_inline_artwork(key, text, chars, page, fonts, earlier):
         raise NativeLayoutError(f'{key}: русский текст не помещается без привязки пояснений к пиктограммам.')
     name = 'PTBold' if all(char.bold for char in chars) else 'PT'
     font = fonts[name]
-    original_keys = {char.key for char in chars}
-    other_text = [char.box for char in glyphs(page) if char.key not in original_keys]
     local_art = [rect for rect in shapes if rect in anchors or rect.width <= 40 and rect.height <= 28]
     for factor in (1, .95, .90, MIN_FONT_SCALE):
         size = origin.size * factor
@@ -783,7 +788,7 @@ def fit_inline_artwork(key, text, chars, page, fonts, earlier):
                     break
                 rect = ink + (x, y, x, y)
                 row = (line, y, rect, None)
-                if (any(rect.intersects(obstacle) for obstacle in local_art + other_text)
+                if (any(rect.intersects(obstacle) for obstacle in [*local_art, *protected])
                         or not earlier([row], name, size)):
                     break
                 parts.append({'font': name, 'size': size, 'color': _rgb(origin.color), 'rows': [row]})
@@ -983,6 +988,51 @@ TOC_ENTRY = re.compile(r'(\d+(?:\.\d+)*\.)\s*(.+?)\.{4,}\s*(\d+)\s*(?=\n|$)')
 def toc_entries(text):
     entries = TOC_ENTRY.findall(text)
     return entries if entries and not TOC_ENTRY.sub('', text).strip() else []
+
+
+def fit_plain_toc(key, original, translation, chars, fonts, accept_rows):
+    leader = r'(-{8,})(\d{1,3}(?:-\d{1,3})?)'
+    pattern = re.compile(r'^' + leader + r'\n([^\n]+)$|^([^\n-][^\n]*?)' + leader + r'$', re.M)
+
+    def entries(text):
+        if pattern.sub('', text).strip():
+            return []
+        return [(a or b, first or last) for _, first, a, b, _, last in pattern.findall(text)]
+
+    before, after = entries(original), entries(translation)
+    if not before or [number for _, number in before] != [number for _, number in after]:
+        return None
+    baselines = defaultdict(list)
+    for char in chars:
+        baselines[round(char.origin[1], 2)].append(char)
+    if len(before) != len(baselines):
+        return None
+    parts = []
+    for (y, line), (title, number) in zip(sorted(baselines.items()), after):
+        line.sort(key=lambda c: c.origin[0])
+        printed = re.search(leader + r'$', ''.join(c.text for c in line))
+        if printed is None or printed[2] != number:
+            return None
+        base = line[0]
+        left, right = base.origin[0], line[-1].box.x1
+        name = 'PTBold' if base.bold else 'PT'
+        font = fonts[name]
+        for factor in (1, .95, .90, MIN_FONT_SCALE):
+            size = base.size * factor
+            width = lambda value: font.text_length(value, fontsize=size)
+            count = int((right - left - width(title + number)) / width('-'))
+            if count < 4:
+                continue
+            wording = title + '-' * count + number
+            ink = measured_line_ink(wording, name, size, width(wording))
+            if ink is not None:
+                row = (wording, y, ink + (left, y, left, y), None)
+                if accept_rows([row], name, size):
+                    parts.append({'font': name, 'size': size, 'color': _rgb(base.color), 'rows': [row]})
+                    break
+        else:
+            raise NativeLayoutError(f'{key}: строка оглавления не помещается в исходную область.')
+    return parts
 
 
 def layout_linked_toc(key, original, translation, chars, records, fonts, accept_rows):
@@ -1278,7 +1328,20 @@ def page_plan(page, entries, translations, fonts, refs, *, headings=(), prose=No
                       normalize_source(expected) in (normalize_source(observed), normalize_source(semantic)))
         if expected not in (observed, semantic) and not equivalent:
             raise NativeLayoutError(f'{key}: исходные глифы не совпали с привязкой фрагмента.')
-        text = translations[key]
+        text = translations[key].translate(str.maketrans('（）：', '():'))
+        text = re.sub(r'(?<=\d)″', '"', text)
+        if group[0].text == '●' and fragment['text'].startswith('●\x01'):
+            written = re.match(r'^\s*[●•]\s+', text)
+            body_start = next((i for i in range(1, len(group)) if group[i].text != '\x01'), None)
+            if written and body_start is not None:
+                marker = group[0]
+                ownership.pop(marker.key)
+                obstacles.append(marker.box)
+                source[key] = group = group[1:]
+                native[key] = box = bounds(c.box for c in group[body_start - 1:])
+                text = text[written.end():]
+        text = re.sub(r'(?m)^([ \t]*)●(?=\s)', r'\1•', text)
+        text = re.sub(r'(?<=[A-G])[♯♭]', lambda sign: '#' if sign[0] == '♯' else 'b', text)
         pluses = [glyph for glyph in group if glyph.text == '+']
         substitutions = [any(plus_minus_rule(draw, glyph) for draw, _ in translated_outlines.values())
                          for glyph in pluses]
@@ -1335,24 +1398,53 @@ def page_plan(page, entries, translations, fonts, refs, *, headings=(), prose=No
             planned[key] = {'font': name, 'size': size, 'color': color, 'rows': rows,
                             'box': area, 'text': text, 'badge': None}
             continue
-        if (set(fragment.get('artwork_ids', ())) & connector_diagrams and '\n' in text
+        label_lines = fragment.get('source_lines', ())
+        separated_labels = (
+            fragment.get('artwork_ids') and 3 <= len(label_lines) <= 5
+            and all(len(row['text']) <= 24 and fitz.Rect(row['box']).height <= 13 for row in label_lines)
+            and max(row['box'][0] for row in label_lines) > min(row['box'][2] for row in label_lines) + 10
+            and len({round(row['box'][1], 1) for row in label_lines}) == len(label_lines)
+        )
+        inline_callouts = (
+            fragment.get('artwork_ids') and len(label_lines) == 4
+            and all(label_lines[i]['text'].strip().isdigit() for i in (0, 2))
+            and all(a['box'][2] < b['box'][0] and abs(a['box'][3] - b['box'][3]) < 8
+                    for a, b in zip(label_lines, label_lines[1:]))
+        )
+        if ((set(fragment.get('artwork_ids', ())) & connector_diagrams or separated_labels or inline_callouts)
+                and '\n' in text
                 and key not in links_by_id and semantic == observed):
             retained_labels = [anchors[ident] for ident in raster_keys if ident in figure_labels]
             protected = [*untouched, *retained_labels,
                          *(row[2] for plan in planned.values() for row in plan['rows'])]
-            parts = fit_connector_lines(key, text, group, page, fonts, protected)
+            parts = fit_connector_lines(key, text, group, page, fonts, protected,
+                                        source_boxes=[fitz.Rect(row['box']) for row in label_lines] if inline_callouts else ())
             if parts:
                 rows = [part['rows'][0] for part in parts]
                 planned[key] = {**parts[0], 'box': bounds(row[2] for row in rows), 'rows': rows,
                                 'text': text, 'badge': None, 'styled_rows': parts}
                 continue
-        if (fragment.get('logical_members') and fragment.get('artwork_ids') and not fragment.get('cell_box')
-                and key not in links_by_id and '\n' in text and semantic == observed):
+        if key not in links_by_id and '--------' in fragment['text'] and all(c.horizontal for c in group):
+            def clears_toc(rows, name, size):
+                return (not any(row[2].intersects(rect) for row in rows for rect in untouched)
+                        and not any(rows_overlap(row, name, size, prior, plan) for plan in planned.values()
+                                    for prior in plan['rows'] for row in rows))
+
+            parts = fit_plain_toc(key, fragment['text'], text, group, fonts, clears_toc)
+            if parts:
+                rows = [part['rows'][0] for part in parts]
+                planned[key] = {**parts[0], 'box': bounds(row[2] for row in rows), 'rows': rows,
+                                'text': '\n'.join(row[0] for row in rows), 'badge': None, 'styled_rows': parts}
+                continue
+        explicit_icon_gloss = re.search(r'\n[ \t]*\([^()\n]{2,30}\)', fragment['text'])
+        if (fragment.get('artwork_ids') and not fragment.get('cell_box')
+                and key not in links_by_id and semantic == observed
+                and (fragment.get('logical_members') and '\n' in text or explicit_icon_gloss and '(' in text)):
             def clears_inline(rows, name, size):
                 return not any(rows_overlap(row, name, size, prior, plan) for plan in planned.values()
                                for prior in plan['rows'] for row in rows)
 
-            inline = fit_inline_artwork(key, text, group, page, fonts, clears_inline)
+            inline = fit_inline_artwork(key, text, group, page, fonts, untouched, clears_inline)
             if inline:
                 parts, marker, inline_anchors = inline
                 rows = [part['rows'][0] for part in parts]
@@ -1661,7 +1753,28 @@ def page_plan(page, entries, translations, fonts, refs, *, headings=(), prose=No
         try:
             placement = place_in_room()
         except NativeLayoutError:
-            if (fragment.get('allow_local_reflow') and not fragment.get('artwork_ids')
+            banner = None
+            if (centered and not linked and not symbols and solid_badge is None
+                    and all(c.color == 0xffffff and c.horizontal
+                            and abs(c.origin[1] - group[0].origin[1]) < .25 for c in group)):
+                baseline = group[0].origin[1]
+                banner = next((band for band in heading_bands(page, drawings)
+                               if band.x0 <= box.x0 < box.x1 <= band.x1
+                               and band.y0 < baseline < band.y1
+                               and abs((band.x0 + band.x1 - box.x0 - box.x1) / 2) < 2), None)
+            if banner is not None:
+                band_room = banner + (1, .4, -1, -.4)
+                others = [*untouched, *(rect for ident, rect in native.items() if ident != key),
+                          *(anchor for _, anchor, _ in page_links)]
+
+                def clears_band(rows, name, size):
+                    return (clears_earlier_rows(rows, name, size)
+                            and not any(rect.intersects(other) for _, _, rect, _ in rows for other in others))
+
+                placement = fit_tight_source_lines(key, text, group, band_room, fonts, clears_band, centered=True)
+                if placement is None:
+                    raise
+            elif (fragment.get('allow_local_reflow') and not fragment.get('artwork_ids')
                     and cell_box is None and not linked and not symbols and not centered and not badge
                     and solid_badge is None and source_warning is None and key not in paragraphs
                     and all(c.horizontal for c in group)):
