@@ -3633,7 +3633,7 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
                   if cropped_batches or split_figure or len(destinations[before]) > 1 else visual_pairs)
         manifest, images = await run_pdf(render, source, output, group, trial)
         pair = manifest[0]
-        async def check(subset):
+        async def check(subset, pair=pair, images=images, *, isolated=False):
             keys = {(row['id'], before, after) for row in subset}
             payload = {'pair': {**pair, 'regions': subset}}
             if pdf_sha256 is not None:
@@ -3644,8 +3644,8 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
             if (not fits(api.profile, COMPARE, payload, cap, len(images)) or
                     len(subset) * 150 > api.profile.reply_limit) and len(subset) > 1:
                 middle = len(subset) // 2
-                await check(subset[:middle])
-                await check(subset[middle:])
+                await check(subset[:middle], pair, images, isolated=isolated)
+                await check(subset[middle:], pair, images, isolated=isolated)
             else:
                 # Unchanged page images/regions reuse the first comparison even after repair.
                 task = COMPARE
@@ -3667,6 +3667,10 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
                              'beside the omission. Copy the quote exactly, without changing its whitespace or casing.')
                 task += ('\nAssess only the listed regions. Content elsewhere in the source image may be mapped '
                          'to another output page. Report missing content only for a listed source region.')
+                if isolated:
+                    task += ('\nEach observation must have 30–500 characters. Quote one representative '
+                             'control, value, or phrase from the supplied source and output for each ID. '
+                             'Describe any difference you find in findings.')
                 if any(row.get('artwork_description') or row.get('diagram_pictograms') for row in subset):
                     task += ('\nAn artwork_description or diagram_pictograms entry identifies a non-text graphic. '
                              'Check its visual preservation against the source. Those descriptions are inventory '
@@ -3692,7 +3696,7 @@ async def compare(api, source, output, regions, trial, run_pdf, update, *, round
                 if 'original_image_clip' in pair:
                     task += ('\nThe two images are cropped. Each image_clip gives its bounds in original '
                              'page coordinates. Check the listed source_box and output_box only.')
-                if overview:
+                if overview and not isolated:
                     task += ('\nUse the images identified as overview only for page context. '
                              'Use the detail pair and the provided text to evaluate the listed IDs.')
                 if any(row.get('other_parts_of_source_figure') for row in subset):
@@ -3750,6 +3754,8 @@ Correct the listed response errors for this pair. Check only the listed regions 
 The original and output images may contain material assigned to other pairs. A block outside
 the listed regions is not missing merely because it appears on a different output page.
 Return checks and findings using the specified IDs and exact source and output page numbers.
+Keep each observation and each issue between 30 and 500 characters. Put long explanations in
+separate specific findings. Condense existing observations that exceed the field length.
 For a claim about more than one region, use separate items. If a prior claim is outside this
 pair, omit it after checking the listed regions. Do not drop any issue that is in scope.'''
                     repair = {**payload, 'validation_feedback': problems[:8], 'previous_reply': reply}
@@ -3759,6 +3765,21 @@ pair, omit it after checking the listed regions. Do not drop any issue that is i
                     corrected = await api.ask(stage, repair_task, repair, lambda answer: answer, images=images, output=cap)
                     fixed, problems = comparison_assessment(corrected, keys)
                     if problems:
+                        if coverage_path is not None and not isolated:
+                            middle = (len(subset) + 1) // 2
+                            for half in (subset[:middle], subset[middle:]):
+                                if not half:
+                                    continue
+                                ids = {row['id'] for row in half}
+                                detail = [row for row in group if row['id'] in ids]
+                                crops, detail_images = await run_pdf(
+                                    partial(visual_pairs, crop=True, compact=True, overview=False),
+                                    source, output, detail, trial)
+                                await check(crops[0]['regions'], crops[0], detail_images, isolated=True)
+                            for item in [*accepted, *fixed]:
+                                if item not in findings:
+                                    findings.append(item)
+                            return
                         raise ReplyError(f'Оригинал {before} → издание {after}: ' + ' | '.join(problems[:6]))
                     accepted.extend(row for row in fixed if row not in accepted)
                     reviewed_replies.append(corrected)
