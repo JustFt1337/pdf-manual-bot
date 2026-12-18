@@ -218,7 +218,8 @@ def translate_upload(source, cache, jobs, key, max_requests=None):
 
     with client:
         reason = recover(
-            client, jobs, meter(source, 20, 47, "Перевожу текст", "Фрагменты")
+            client, jobs, meter(source, 20, 47, "Перевожу текст", "Фрагменты"),
+            on_review=meter(source, 67, 0, "Сверяю перевод", "Принято фрагментов"),
         )
         if reason:
             return result(reason)

@@ -11,9 +11,10 @@ import httpx
 
 from . import archive_packets as gateway
 from .archive import PROMPT, write
-from .archive_review import review
+from .archive_review import is_interface_heading, review
 from .auto_budget import RequestLimitReached
 from .language import EN_PROHIBITION, RU_NEGATION, switch_positions
+from .tag_wording import named_tags_preserved, split_descriptive_absence
 from .technical_values import preserves_technical_values
 
 MODELS = ("gpt-6.1-terra", "glm-5.3-flash")
@@ -144,6 +145,8 @@ def translation_issue(src, target):
         return "invalid-translation"
     if not preserves_technical_values(src, target):
         return "technical-values"
+    if is_interface_heading(src):
+        return None if src.strip() == target.strip() else "critical-wording"
     prohibition = EN_PROHIBITION.search(src) or _EXTRA_NEGATION.search(src)
     if not _CYRILLIC.search(target) and (
         prohibition
@@ -151,7 +154,14 @@ def translation_issue(src, target):
         or (not src.isupper() and _SHORT_INSTRUCTION.search(src))
     ):
         return "invalid-translation"
-    if prohibition and not RU_NEGATION.search(target):
+    if prohibition:
+        remaining = split_descriptive_absence(src, target)
+        if remaining is None:
+            return "critical-wording"
+        en, ru = remaining
+        if (EN_PROHIBITION.search(en) or _EXTRA_NEGATION.search(en)) and not RU_NEGATION.search(ru):
+            return "critical-wording"
+    if not named_tags_preserved(src, target):
         return "critical-wording"
     labels = [state for m in _EXPLICIT_SWITCH.finditer(src) for state in switch_positions(m[0])]
     if labels and labels != switch_positions(target):
@@ -206,7 +216,7 @@ def chunks(entries, limit):
         yield batch
 
 
-def recover(client, jobs, tick):
+def recover(client, jobs, tick, *, on_review=None):
     state = {p: json.loads(p.read_text(encoding="utf8")) for p in jobs}
     total = sum(len(d["source"]) for d in state.values())
     runner = Recovery(client)
@@ -314,6 +324,8 @@ def recover(client, jobs, tick):
         return runner.reason
     try:
         runner.wait()
+        if on_review is not None:
+            on_review(done, total)
         review(client, jobs, accept_revision=valid, same_values=preserves_technical_values)
     except RequestLimitReached:
         return "request-limit"
