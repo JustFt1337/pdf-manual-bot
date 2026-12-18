@@ -27,3 +27,23 @@ jobs:
       - run: python -m pip install -r requirements.txt
       - run: python -m pip check
       - run: python -m unittest discover -s tests -v
+
+  docker-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the BotHost image
+        run: docker build --tag pdf-manual-bot:ci .
+      - name: Verify the entrypoint with the BotHost application mount
+        run: |
+          mkdir -p "$RUNNER_TEMP/bothost-empty-app"
+          mount="type=bind,src=$RUNNER_TEMP/bothost-empty-app,dst=/app,readonly"
+          docker run --rm --network none --mount "$mount" pdf-manual-bot:ci --check-runtime
+          status=0
+          docker run --rm --network none --mount "$mount" pdf-manual-bot:ci >bot-start.log 2>&1 || status=$?
+          cat bot-start.log
+          test "$status" -eq 2
+          grep -F 'TELEGRAM_ALLOWED_IDS' bot-start.log
