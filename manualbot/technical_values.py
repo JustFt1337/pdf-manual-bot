@@ -166,7 +166,14 @@ _POSTFIX_COMPARISON = re.compile(
     rf"{_HSPACE}+({_alternatives(_POSTFIX)})(?!\w|{_HSPACE}+(?:than|чем)\b)", re.I
 )
 _UNIT_BOUND = re.compile(rf"{_HSPACE}+(max(?:imum)?|min(?:imum)?)(?!\w)\.?", re.I)
-_TIME_UNITS = {"s", "ms", "us", "min", "h"}
+_NO_UNIT_BOUNDS = {"s", "ms", "us", "min", "h", "decade"}
+_DECADE_NUMBER = re.compile(r"[12][0-9]{2}0")
+_DECADE_CONTEXT = re.compile(
+    rf"(?<!\w)(?:(?:early|late|mid)[-–—]?|"
+    rf"(?:in|of|from|since|during|throughout){_HSPACE}+the){_HSPACE}*$", re.I
+)
+_DECADE_EN = re.compile(r"['’]?s(?!\w)")
+_DECADE_RU = re.compile(r"[-‑–—](?:х|е|ые)(?!\w)", re.I)
 _LINKS = {
     **dict.fromkeys(("-", "−", "–", "—", "…", "...", "to", "до"), "range"),
     **dict.fromkeys(("x", "х", "×"), "×"),
@@ -213,6 +220,20 @@ def _unit(text, end):
     return tuple(terms), end
 
 
+def _calendar_decade(text, match, gap):
+    # A bare '1980s' is ambiguous: leave it as seconds without a calendar cue.
+    # A decade remains a distinct ordered value, not an ignored unit or number.
+    before = text[match.start() - 1] if match.start() else ""
+    if not _DECADE_NUMBER.fullmatch(match[0]) or before.isalnum() or before == "_":
+        return None
+    suffix = _DECADE_RU.match(text, match.end())
+    if suffix is None and _DECADE_CONTEXT.search(gap):
+        suffix = _DECADE_EN.match(text, match.end())
+    if suffix and not (_UNIT_CHAIN.match(text, suffix.end()) or _UNIT_POWER.match(text, suffix.end())):
+        return suffix.end()
+    return None
+
+
 def technical_values(text):
     """Return ordered numeric lexemes with their nearby operators and units."""
     text = normalize_numeric_notation(text).translate(_PRINTED_NUMBERS)
@@ -240,7 +261,10 @@ def technical_values(text):
                 comparison = _PHRASES[" ".join(phrase[1].lower().split())]
                 gap = gap[:phrase.start()]
             link = _LINKS.get(gap.strip().lower(), "") if values else ""
-        if _NUMBER_LABEL.search(gap) and _WITH_PREPOSITION.match(text, match.end()):
+        decade_end = None if sign or comparison or link else _calendar_decade(text, match, gap)
+        if decade_end is not None:
+            unit, end = ("decade",), decade_end
+        elif _NUMBER_LABEL.search(gap) and _WITH_PREPOSITION.match(text, match.end()):
             # In 'step 5 with the cable ...' the Russian '5 с отключённым
             # кабелем' follows an identifier, not a duration.
             unit, end = None, match.end()
@@ -257,7 +281,7 @@ def technical_values(text):
         if bound := _POSTFIX_COMPARISON.match(text, end):
             postfix = _POSTFIX[" ".join(bound[1].lower().split())]
             end = bound.end()
-        elif unit and unit[0] not in _TIME_UNITS and (bound := _UNIT_BOUND.match(text, end)):
+        elif unit and unit[0] not in _NO_UNIT_BOUNDS and (bound := _UNIT_BOUND.match(text, end)):
             postfix = "≤" if bound[1].lower().startswith("max") else "≥"
             end = bound.end()
         if postfix:

@@ -4,6 +4,31 @@ from manualbot.technical_values import preserves_technical_values
 
 
 class TechnicalValueTests(unittest.TestCase):
+    def test_calendar_decades_do_not_consume_duration_units(self):
+        for source, target in (
+            ("Based on an early 1980s guitar pedal.", "Основан на гитарной педали начала 1980-х годов."),
+            ("The console debuted in the early 2000s.", "Пульт представили в начале 2000-х."),
+            ("A processor from the 1990s.", "Процессор 1990-х годов."),
+            ("Introduced in the mid-1980s.", "Представлен в середине 1980‑х."),
+            ("Wait for 1980s.", "Подождите 1980 секунд."),
+            ("Wait for the 1980s delay.", "Выдержите задержку в 1980 секунд."),
+            ("Wait at least 1980s.", "Подождите не менее 1980 секунд."),
+            ("A unit from the 1990s; wait 1980s.", "Устройство 1990-х годов; подождите 1980 с."),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertTrue(preserves_technical_values(source, target))
+        for source, target in (
+            ("Based on an early 1980s guitar pedal.", "Основан на гитарной педали начала 1990-х."),
+            ("A processor from the 1990s.", "Процессор 1990 года."),
+            ("A processor from the 1990s.", "Процессор 1990 секунд."),
+            ("Wait 1980s.", "Подождите 1980."),
+            ("Wait 1980s.", "Подождите 1980 миллисекунд."),
+            ("Wait 1980s.", "Подождите до 1980-х."),
+            ("Wait 1980s.", "Подождите 1990 с."),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertFalse(preserves_technical_values(source, target))
+
     def test_rejects_magnitude_unit_boundary_and_operator_changes(self):
         for source, target in (
             ("Use 5 mA", "Подайте 5 А"),

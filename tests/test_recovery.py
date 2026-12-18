@@ -56,6 +56,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(reason, "balance")
         self.assertEqual(len(calls), 1)
 
+    def test_calendar_decade_translation_is_persisted_without_retries(self):
+        english = "The effect emulates an early 1980s guitar pedal. It adds two lower tones."
+        russian = "Эффект имитирует гитарную педаль начала 1980-х годов. Он добавляет два более низких тона."
+        write(self.p, {"source": {"0": english}, "ru": {}, "scan": False, "done": False})
+        reason, calls = self.run_gateway([({"0": russian}, {})])
+        self.assertEqual(reason, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.read()["ru"], {"0": russian})
+        self.assertTrue(self.read()["done"])
+        self.assertNotIn("translation_checks", self.read())
+
     def test_limit(self):
         self.assertEqual(
             delay(httpx.Response(429, headers={"Retry-After": "17"}), 0), 17
