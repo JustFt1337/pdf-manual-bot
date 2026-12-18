@@ -285,7 +285,7 @@ class TelegramEditionTest(IsolatedAsyncioTestCase):
                 self.assertEqual(resumed.ledger['requests'], 2)
                 self.assertEqual(resumed.stats['analysis']['cached'], 1)
 
-    async def run_fixture(self, outcome, *, shared_gateway=False):
+    async def run_fixture(self, outcome, *, shared_gateway=False, enable_footer=False):
         calls, sent, stages = [], [], []
         use_sol = outcome in ('sol_success', 'sol_http_error')
         use_opus = outcome in ('opus_success', 'opus_http_error')
@@ -506,11 +506,16 @@ class TelegramEditionTest(IsolatedAsyncioTestCase):
                     return self.confirmation_card
                 return SimpleNamespace(edit_reply_markup=AsyncMock())
 
-            async def answer_document(self, file, **_):
+            async def answer_document(self, file, **kwargs):
                 self.output_name = file.filename
                 with fitz.open(file.path) as output:
                     sent.append(''.join(page.get_text() for page in output))
+                    if enable_footer:
+                        links = [link.get('uri') for page in output for link in page.get_links()]
+                        self_assert.assertIn('https://example.org/help/', links)
+                        self_assert.assertIn('Футер:', kwargs['caption'])
 
+        self_assert = self
         upload = Upload()
         download_attempts = 0
 
@@ -538,6 +543,9 @@ class TelegramEditionTest(IsolatedAsyncioTestCase):
         async def poll(dispatcher, *_args, **_kwargs):
             receive = next(handler.callback for handler in dispatcher.message.handlers if handler.callback.__name__ == 'receive')
             approve = dispatcher.callback_query.handlers[0].callback
+            if enable_footer:
+                handler = next(h.callback for h in dispatcher.message.handlers if h.callback.__name__ == 'set_footer')
+                await handler(upload, SimpleNamespace(args='https://example.org/help/ Справка'))
             await receive(upload)
             await asyncio.wait_for(approved.wait(), timeout=5)
             self.assertIn('весь PDF (2 стр.)', upload.assertion_text)
@@ -628,6 +636,9 @@ class TelegramEditionTest(IsolatedAsyncioTestCase):
 
     async def test_one_confirmation_runs_all_five_stages(self):
         await self.run_fixture('success')
+
+    async def test_confirmed_edition_adds_configured_footer_after_checks(self):
+        await self.run_fixture('success', enable_footer=True)
 
     async def test_sol_runs_all_five_stages_with_its_own_endpoint_key_and_cache(self):
         await self.run_fixture('sol_success')
