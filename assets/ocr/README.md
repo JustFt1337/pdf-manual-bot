@@ -1,0 +1,1 @@
+English OCR data from [tesseract-ocr/tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast/blob/main/eng.traineddata), unmodified. Licensed under Apache-2.0. SHA-256 `7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2`.

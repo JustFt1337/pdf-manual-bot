@@ -27,6 +27,7 @@ class Progress:
     outcome: str = ''
     stats: dict = field(default_factory=dict)
     premium_icons: bool = True
+    simple: bool = False
 
     def set(self, percent, stage, detail='', *, outcome=''):
         self.percent = max(self.percent, percent)
@@ -55,7 +56,16 @@ class Progress:
         log.info('job=%s api=%s %s',self.job_id,event,data)
         self.changed.set()
 
+    def markup(self):
+        if not self.simple:
+            return {}
+        from .release_ui import keyboard
+        return {'reply_markup': keyboard(self)}
+
     def render(self):
+        if self.simple:
+            from .release_ui import render
+            return render(self)
         filled = self.percent // 10
         elapsed = int(time.monotonic()-self.start)
         used = f'{elapsed//60} мин {elapsed%60:02d} с' if elapsed >= 60 else f'{elapsed} с'
@@ -93,7 +103,7 @@ class Progress:
         retry_at = last_at
         while True:
             self.changed.clear()
-            delay = max(0, last_at+2-time.monotonic(), retry_at-time.monotonic())
+            delay = max(0, last_at+(1.5 if self.simple else 2)-time.monotonic(), retry_at-time.monotonic())
             if delay:
                 await asyncio.sleep(delay)
             text = self.render()
@@ -101,7 +111,7 @@ class Progress:
             delivered = True
             try:
                 if text != last_text:
-                    await asyncio.wait_for(message.edit_text(text, parse_mode='HTML'), timeout=8)
+                    await asyncio.wait_for(message.edit_text(text, parse_mode='HTML', **self.markup()), timeout=8)
                     last_text = text
                     last_at = time.monotonic()
             except TelegramRetryAfter as e:

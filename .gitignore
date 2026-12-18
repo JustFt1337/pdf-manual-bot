@@ -7,3 +7,7 @@ local/
 *.log
 *.sqlite3
 outputs/
+
+tmp/
+output/
+.ruff_cache/

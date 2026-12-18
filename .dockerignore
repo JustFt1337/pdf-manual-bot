@@ -1,0 +1,9 @@
+*
+!main.py
+!requirements.txt
+!manualbot/
+!manualbot/*.py
+!assets/
+!assets/**
+**/__pycache__/
+**/*.pyc
