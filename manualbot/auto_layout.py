@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -203,6 +204,74 @@ def shared_lines(items, changes, boxes):
             items[i]["words"] += items[j]["words"]
 
 
+def restore_scan_text(page, image, item, value, obstacles):
+    """Place an OCR translation only over its words and verified blank space."""
+    box = pdf.Rect(item["box"])
+    bounds = page.rect
+    words = [pdf.Rect(w) for w in item["words"]]
+    if not words or box.is_empty or not bounds.contains(box):
+        return None
+    masks = [w + (-0.5, -0.5, 0.5, 0.5) for w in words]
+    margin = box + (-1.5, -1.5, 1.5, 1.5)
+    if not bounds.contains(margin) or any(margin.intersects(r) for r in obstacles):
+        return None
+    if any(w.is_empty or not box.contains(w) for w in words):
+        return None
+
+    def pixels(rect):
+        return (
+            math.floor(2 * rect.x0), math.floor(2 * rect.y0),
+            math.ceil(2 * rect.x1), math.ceil(2 * rect.y1),
+        )
+
+    # Keep a small gutter between the OCR line and nearby text or model output.
+    right = min(bounds.x1 - 1.5, box.x1 + 32)
+    for r in obstacles:
+        if r.x0 >= box.x1 and r.y0 < margin.y1 and r.y1 > margin.y0:
+            right = min(right, r.x0 - 1.5)
+    right = max(box.x1, right)
+    crop = pdf.Rect(margin.x0, margin.y0, right + 1.5, margin.y1)
+    left, top, _, _ = pixels(crop)
+    patch = image.crop(pixels(crop))
+    bg = patch.getpixel((0, 0))
+    pen = ImageDraw.Draw(patch)
+    for rect in masks:
+        x, y, x1, y1 = pixels(rect)
+        pen.rectangle((x - left, y - top, x1 - left - 1, y1 - top - 1), fill=bg)
+
+    def blank(rect):
+        x, y, x1, y1 = pixels(rect)
+        sample = patch.crop((x - left, y - top, x1 - left, y1 - top))
+        return all(low >= 244 for low, _ in sample.getextrema())
+
+    if min(bg) < 244 or not blank(margin):
+        return None
+    style = {"bold": item.get("bold", False)}
+    base = min(item.get("size", box.height), box.height / 1.03, 18)
+    areas = [box]
+    if right > box.x1:
+        areas.append(pdf.Rect(box.x0, box.y0, right, box.y1))
+    for factor in (1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7):
+        size = base * factor
+        if size < 6.5:
+            break
+        for area in areas:
+            lines = lines_for(value, style, area, size)
+            if not lines or any(
+                not blank(r + (-0.5, -0.5, 0.5, 0.5)) for r, _ in lines
+            ):
+                continue
+            for rect in masks:
+                page.draw_rect(rect, color=None, fill=tuple(c / 255 for c in bg))
+            for r, line in lines:
+                draw(
+                    page, r.x0, r.y0 + size * 0.81, line, size,
+                    style["bold"], (0.12, 0.10, 0.10), True,
+                )
+            return size, [r for r, _ in lines]
+    return None
+
+
 def scan_layout(page, data, regions):
     boxes = regions["boxes"]
     image = background(page, 2)
@@ -230,6 +299,7 @@ def scan_layout(page, data, regions):
     records = []
     miss = []
     rendered = []
+    obstacles = [box for _, box, _, _ in raw]
     for k, box, count, value in raw:
         cell = count == "cell"
         step = box.height / (1 if cell else count)
@@ -287,20 +357,38 @@ def scan_layout(page, data, regions):
         records.append([k, round(size, 3), [list(r) for r, _ in lines]])
         if has_regions:
             rendered.append(box + (-2, -2, 2, 2))
+            obstacles.extend(r for r, _ in lines)
     uncovered = []
     if has_regions:
-        # A nonempty region response replaces the OCR fallback, not just the
-        # OCR text within those regions. Report any known omitted translation.
+        from .recovery import valid
+
+        ocr_boxes = [pdf.Rect(item["box"]) for item in data["items"]]
         for key, value in data["ru"].items():
-            if normalize(value) == normalize(data["source"][key]) or not re.search("[А-Яа-яЁё]", value):
+            source = data["source"][key]
+            if normalize(value) == normalize(source) or not re.search("[А-Яа-яЁё]", value):
                 continue
-            item = data["items"][int(key)]
+            index = int(key)
+            item = data["items"][index]
+            covered = []
             for bounds in item["words"] or [item["box"]]:
                 r = pdf.Rect(bounds)
                 center = pdf.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
-                if not any(center in region for region in rendered):
-                    uncovered.append(int(key))
-                    break
+                covered.append(any(center in region for region in rendered))
+            if all(covered):
+                continue
+            if not any(covered) and valid(source, value):
+                result = restore_scan_text(
+                    page, image, item, normalize(value),
+                    obstacles + [r for i, r in enumerate(ocr_boxes) if i != index],
+                )
+                if result:
+                    size, rects = result
+                    obstacles.extend(rects)
+                    records.append(
+                        [len(boxes) + index, round(size, 3), [list(r) for r in rects]]
+                    )
+                    continue
+            uncovered.append(index)
     return records, miss, uncovered
 
 

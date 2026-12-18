@@ -1,8 +1,12 @@
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pymupdf as pdf
 
 from manualbot.auto import groups, read_native
+from manualbot.auto_bot import assemble_upload, prepare_upload
 from manualbot.auto_layout import cell_bounds, plan_page, scan_layout, shared_lines, validate
 from manualbot.auto_scan import detect, runs
 
@@ -65,6 +69,8 @@ class AutomaticLayoutTests(unittest.TestCase):
         with pdf.open() as doc:
             page = doc.new_page(width=250, height=200)
             first, second = [15, 20, 75, 35], [15, 75, 110, 90]
+            page.draw_line((5, 83), (125, 83))  # Graphic crosses the candidate.
+            before = bytes(page.get_pixmap(clip=pdf.Rect(0, 65, 135, 95)).samples)
             data = {
                 "source": {"0": "Volume", "1": "Disconnect power"},
                 "ru": {"0": "Громкость", "1": "Отключите питание"},
@@ -76,3 +82,73 @@ class AutomaticLayoutTests(unittest.TestCase):
             self.assertEqual(len(records), 1)
             self.assertFalse(miss)
             self.assertEqual(uncovered, [1])
+            self.assertEqual(before, bytes(page.get_pixmap(clip=pdf.Rect(0, 65, 135, 95)).samples))
+
+    def test_partial_scan_restores_an_isolated_cached_translation(self):
+        with pdf.open() as native, pdf.open() as raster:
+            p = native.new_page(width=250, height=200)
+            p.insert_text((20, 30), "Volume", fontsize=12)
+            p.insert_text((20, 85), "Disconnect power", fontsize=12)
+            words = [w[:4] for w in p.get_text("words")]
+            first = pdf.Rect(words[0])
+            second = pdf.Rect(words[1]) | pdf.Rect(words[2])
+            page = raster.new_page(width=250, height=200)
+            page.insert_image(page.rect, pixmap=p.get_pixmap(matrix=pdf.Matrix(2, 2)))
+            data = {
+                "source": {"0": "Volume", "1": "Disconnect power"},
+                "ru": {"0": "Громкость", "1": "Отключите питание"},
+                "items": [
+                    {"box": list(first), "words": words[:1]},
+                    {"box": list(second), "words": words[1:]},
+                ],
+            }
+            records, miss, uncovered = scan_layout(
+                page, data, {"boxes": [[*first, 1], [*second, 1]], "values": {"0": "Громкость"}}
+            )
+            self.assertEqual([r[0] for r in records], [0, 3])
+            self.assertFalse(miss or uncovered)
+            self.assertIn("Отключите питание", page.get_text())
+
+    def test_partial_scan_does_not_restore_partly_covered_ocr_line(self):
+        with pdf.open() as doc:
+            page = doc.new_page(width=250, height=200)
+            left, right = [15, 20, 70, 35], [75, 20, 130, 35]
+            data = {
+                "source": {"0": "Volume control"}, "ru": {"0": "Регулятор громкости"},
+                "items": [{"box": [15, 20, 130, 35], "words": [left, right]}],
+            }
+            records, miss, uncovered = scan_layout(
+                page, data, {"boxes": [[*left, 1]], "values": {"0": "Громкость"}}
+            )
+            self.assertEqual(len(records), 1)
+            self.assertFalse(miss)
+            self.assertEqual(uncovered, [0])
+            self.assertNotIn("Регулятор", page.get_text())
+
+    def test_scanned_upload_delivers_omitted_line_using_real_ocr(self):
+        with TemporaryDirectory() as work, pdf.open() as native, pdf.open() as raster:
+            root = Path(work)
+            source, output = root / "scan.pdf", root / "edition.pdf"
+            p = native.new_page(width=250, height=200)
+            p.insert_text((20, 35), "Volume", fontsize=14)
+            p.insert_text((20, 85), "Disconnect power", fontsize=14)
+            page = raster.new_page(width=250, height=200)
+            page.insert_image(page.rect, pixmap=p.get_pixmap(matrix=pdf.Matrix(3, 3)))
+            raster.save(source)
+
+            ocr = Path(__file__).resolve().parents[1] / "assets" / "ocr"
+            job, = prepare_upload(source, root / "cache", ocr)
+            data = json.loads(job.read_text(encoding="utf8"))
+            translations = {"Volume": "Громкость", "Disconnect power": "Отключите питание"}
+            data["ru"] = {key: translations[text] for key, text in data["source"].items()}
+            data["done"] = True
+            job.write_text(json.dumps(data), encoding="utf8")
+            first = next(data["items"][int(k)]["box"] for k, v in data["source"].items() if v == "Volume")
+            job.with_suffix(".regions").write_text(json.dumps({
+                "boxes": [[*first, 1]], "values": {"0": "Громкость"},
+            }), encoding="utf8")
+
+            detail = assemble_upload(source, root / "cache", output, 1_000_000)
+            self.assertEqual(detail, "Страниц — 1.")
+            with pdf.open(output) as final:
+                self.assertIn("Отключите питание", final[0].get_text())
