@@ -14,11 +14,33 @@ from dotenv import dotenv_values
 from .archive import directory, inputs, translate, write
 from .archive_packets import packets, process
 from .archive_review import review
+from .technical_notation import compact_digit_groups, had_possible_lost_grouping
 
 
 def clean(s):
-    s = re.sub(r"[\x00-\x1f\s]+", " ", s).strip()
+    s = re.sub(r"[\x00-\x1f\s]+", " ", compact_digit_groups(s)).strip()
     return re.sub(r"(?:\.\s*){5,}", " ... ", s)
+
+
+def needs_scan_ocr(page):
+    text = page.get_text().strip()
+    if len(text) >= 15:
+        return False
+    if not re.search(r"[a-zA-Z]{2}", text):
+        return True
+    # A short native heading can be the whole page. Only treat it as a
+    # possible scan cover/header when a substantial raster is also present.
+    covered = sum((pdf.Rect(im["bbox"]) & page.rect).get_area() for im in page.get_image_info())
+    return covered >= 0.6 * page.rect.get_area()
+
+
+def visible_scan_image(page, *, has_images=None):
+    if has_images is None:
+        has_images = bool(page.get_image_info())
+    if not has_images:
+        return False
+    preview = page.get_pixmap(matrix=pdf.Matrix(0.2, 0.2), annots=False)
+    return preview.color_topusage()[0] < 0.995
 
 
 def read_ocr(pg, path, tessdata):
@@ -79,6 +101,7 @@ def read_native(pg):
                     "bold": bool(main["flags"] & 16),
                     "color": main["color"],
                     "horizontal": line["dir"][0] > 0.99,
+                    "direction": list(line["dir"]),
                     "words": [],
                 },
             )
@@ -133,10 +156,28 @@ def prepare_auto(src, root, tessdata, tick=None):
             if tick:
                 tick(i - 1, len(doc))
             jobs.append(path)
-            old = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
-            if old and (old.get("layout_version") == 2 or old.get("ocr")):
-                continue
-            ocr = len(page.get_text().strip()) < 15
+            try:
+                old = json.loads(path.read_text(encoding="utf8"))
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+                # Restore only this page from the source. Do not mask I/O
+                # permission or disk failures, and don't touch valid siblings.
+                old = {}
+            if (not isinstance(old, dict) or not isinstance(old.get("source"), dict)
+                    or not isinstance(old.get("ru"), dict)):
+                old = {}
+            ocr = None
+            if old and isinstance(old.get("items"), list):
+                version = old.get("layout_version")
+                if old.get("ocr"):
+                    ocr = needs_scan_ocr(page)
+                    if ocr:
+                        continue
+                elif version == 4 or (
+                    version == 3 and not any(map(had_possible_lost_grouping, old["source"].values()))
+                ):
+                    continue
+            if ocr is None:
+                ocr = needs_scan_ocr(page)
             lines = (
                 read_ocr(page, path.with_suffix(".words"), tessdata)
                 if ocr
@@ -159,17 +200,20 @@ def prepare_auto(src, root, tessdata, tick=None):
                 if k in old.get("source", {})
             }
             cached = {k: lookup[v] for k, v in source.items() if v in lookup}
+            carry = {}
             if old and old.get("source") == source:
                 cached = old.get("ru", {})
+                carry = {field: old[field] for field in ("revised", "reviewed", "usage") if field in old}
             write(
                 path,
                 {
+                    **carry,
                     "scan": False,
                     "ocr": ocr,
                     "source": source,
                     "items": items,
                     "ru": cached,
-                    "layout_version": 2,
+                    "layout_version": 4,
                     "done": cached.keys() == source.keys(),
                 },
             )
@@ -220,6 +264,12 @@ def main():
     sources = inputs(args.source, args.cache)
     if not sources or args.workers < 1:
         parser.error("Invalid input")
+    if not args.prepare_only:
+        from .auto_layout import batch_outputs
+        try:
+            batch_outputs(sources, args.output)
+        except ValueError as exc:
+            parser.error(str(exc))
     jobs = []
     for src in sources:
         jobs.extend(prepare_auto(src, args.cache, args.tessdata))

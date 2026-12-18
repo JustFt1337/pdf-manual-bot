@@ -2,12 +2,16 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
+from dotenv import load_dotenv
+
 from .pdf import compose, inspect
-from .settings import Footer, ROOT
+from .settings import Footer, ROOT, bot_data_dir
 from .preflight import select
 
 
@@ -29,6 +33,39 @@ def _sanitize_polling_log(record: logging.LogRecord) -> bool:
             for arg in record.args
         )
     return True
+
+
+def _run_logged_bot():
+    from .bot import run
+
+    load_dotenv(ROOT / '.env')
+    data = bot_data_dir(ROOT)
+    # This is the process entry point. Jobs, logs and checkpoints can contain
+    # private document data, even when the host uses a shared data volume.
+    with ExitStack() as cleanup:
+        previous_mask = os.umask(0o077)
+        os.umask(previous_mask | 0o077)
+        cleanup.callback(os.umask, previous_mask)
+        data.mkdir(parents=True, exist_ok=True, mode=0o700)
+        logger = logging.getLogger('manualbot')
+        polling_logger = logging.getLogger('aiogram.dispatcher')
+        for target in (logger, polling_logger):
+            cleanup.callback(target.setLevel, target.level)
+            target.setLevel(logging.INFO)
+        cleanup.callback(setattr, polling_logger, 'propagate', polling_logger.propagate)
+        polling_logger.propagate = False
+        if _sanitize_polling_log not in polling_logger.filters:
+            polling_logger.addFilter(_sanitize_polling_log)
+            cleanup.callback(polling_logger.removeFilter, _sanitize_polling_log)
+        formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
+        for handler in (logging.StreamHandler(), RotatingFileHandler(
+                data / 'bot.log', maxBytes=1_000_000, backupCount=2, encoding='utf-8')):
+            cleanup.callback(handler.close)
+            handler.setFormatter(formatter)
+            for target in (logger, polling_logger):
+                target.addHandler(handler)
+                cleanup.callback(target.removeHandler, handler)
+        asyncio.run(run())
 
 
 async def _run_api(operation):
@@ -191,21 +228,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == 'bot':
-            from .bot import run
-            local = ROOT / 'local'
-            local.mkdir(exist_ok=True)
-            logger = logging.getLogger('manualbot')
-            logger.setLevel(logging.INFO)
-            polling_logger = logging.getLogger('aiogram.dispatcher')
-            polling_logger.setLevel(logging.INFO)
-            polling_logger.propagate = False
-            polling_logger.addFilter(_sanitize_polling_log)
-            formatter = logging.Formatter('%(asctime)s %(levelname)s %(message)s')
-            for handler in (logging.StreamHandler(), RotatingFileHandler(local/'bot.log',maxBytes=1_000_000,backupCount=2,encoding='utf-8')):
-                handler.setFormatter(formatter)
-                logger.addHandler(handler)
-                polling_logger.addHandler(handler)
-            asyncio.run(run())
+            _run_logged_bot()
         elif args.action == 'edition':
             _translate_edition(args.source, args.output, args.ask_model, from_plan=args.from_plan)
         elif args.action == 'table-proof':

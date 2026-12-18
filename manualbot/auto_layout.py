@@ -2,6 +2,7 @@
 
 import itertools
 import json
+import math
 import re
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -9,7 +10,7 @@ from concurrent.futures import ProcessPoolExecutor
 import pymupdf as pdf
 from PIL import ImageDraw
 
-from .archive import directory, write
+from .archive import directory, staged_output, write
 from .archive_layout import FONTS, SYMBOLS, draw
 from .fixed_layout import background, erase, lines_for, place
 
@@ -203,7 +204,112 @@ def shared_lines(items, changes, boxes):
             items[i]["words"] += items[j]["words"]
 
 
-def scan_layout(page, data, regions):
+def restore_scan_text(page, image, item, value, obstacles):
+    """Place an OCR translation only over its words and verified blank space."""
+    box = pdf.Rect(item["box"])
+    bounds = page.rect
+    words = [pdf.Rect(w) for w in item["words"]]
+    if not words or box.is_empty or not bounds.contains(box):
+        return None
+    masks = [w + (-0.5, -0.5, 0.5, 0.5) for w in words]
+    margin = box + (-1.5, -1.5, 1.5, 1.5)
+    if not bounds.contains(margin) or any(margin.intersects(r) for r in obstacles):
+        return None
+    if any(w.is_empty or not box.contains(w) for w in words):
+        return None
+
+    def pixels(rect):
+        return (
+            math.floor(2 * rect.x0), math.floor(2 * rect.y0),
+            math.ceil(2 * rect.x1), math.ceil(2 * rect.y1),
+        )
+
+    # Keep a small gutter between the OCR line and nearby text or model output.
+    right = min(bounds.x1 - 1.5, box.x1 + 32)
+    for r in obstacles:
+        if r.x0 >= box.x1 and r.y0 < margin.y1 and r.y1 > margin.y0:
+            right = min(right, r.x0 - 1.5)
+    right = max(box.x1, right)
+    crop = pdf.Rect(margin.x0, margin.y0, right + 1.5, margin.y1)
+    left, top, _, _ = pixels(crop)
+    patch = image.crop(pixels(crop))
+    bg = patch.getpixel((0, 0))
+    pen = ImageDraw.Draw(patch)
+    for rect in masks:
+        x, y, x1, y1 = pixels(rect)
+        pen.rectangle((x - left, y - top, x1 - left - 1, y1 - top - 1), fill=bg)
+
+    def blank(rect):
+        x, y, x1, y1 = pixels(rect)
+        sample = patch.crop((x - left, y - top, x1 - left, y1 - top))
+        return all(low >= 244 for low, _ in sample.getextrema())
+
+    if min(bg) < 244 or not blank(margin):
+        return None
+    style = {"bold": item.get("bold", False)}
+    base = min(item.get("size", box.height), box.height / 1.03, 18)
+    areas = [box]
+    if right > box.x1:
+        areas.append(pdf.Rect(box.x0, box.y0, right, box.y1))
+    for factor in (1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7):
+        size = base * factor
+        if size < 6.5:
+            break
+        for area in areas:
+            lines = lines_for(value, style, area, size)
+            if not lines or any(
+                not blank(r + (-0.5, -0.5, 0.5, 0.5)) for r, _ in lines
+            ):
+                continue
+            for rect in masks:
+                page.draw_rect(rect, color=None, fill=tuple(c / 255 for c in bg))
+            for r, line in lines:
+                draw(
+                    page, r.x0, r.y0 + size * 0.81, line, size,
+                    style["bold"], (0.12, 0.10, 0.10), True,
+                )
+            return size, [r for r, _ in lines]
+    return None
+
+
+def anchored_scan_masks(page, image, anchors, lines):
+    # Do not erase the band rectangle: it can span diagrams or table rules.
+    words = [pdf.Rect(coords) for coords in anchors]
+    if not words or any(word.is_empty for word in words):
+        return None
+    masks = [word + (-0.5, -0.5, 0.5, 0.5) for word in words]
+    checked = [mask + (-0.8, -0.8, 0.8, 0.8) for mask in masks]
+    checked.extend(line + (-0.65, -0.65, 0.65, 0.65) for line, _ in lines)
+    area = pdf.Rect()
+    for r in checked:
+        if not page.rect.contains(r):
+            return None
+        area |= r
+
+    def pixels(r):
+        return (math.floor(2*r.x0), math.floor(2*r.y0), math.ceil(2*r.x1), math.ceil(2*r.y1))
+
+    left, top, _, _ = pixels(area)
+    sample = image.crop(pixels(area))
+    x, y, _, _ = pixels(checked[0])
+    bg = sample.getpixel((x - left, y - top))
+    if min(bg) < 225:
+        return None
+    pen = ImageDraw.Draw(sample)
+    for r in masks:
+        x, y, x1, y1 = pixels(r)
+        pen.rectangle((x-left, y-top, x1-left-1, y1-top-1), fill=bg)
+    for r in checked:
+        x, y, x1, y1 = pixels(r)
+        extrema = sample.crop((x-left, y-top, x1-left, y1-top)).getextrema()
+        if any(lo < base-18 or hi > base+18 for (lo, hi), base in zip(extrema, bg, strict=True)):
+            return None
+    return masks, tuple(c / 255 for c in bg)
+
+
+def scan_layout(page, data, regions, *, checks=None, covered_keys=None):
+    if checks is None:
+        checks = Counter()
     boxes = regions["boxes"]
     image = background(page, 2)
     raw = []
@@ -212,6 +318,7 @@ def scan_layout(page, data, regions):
         rect = pdf.Rect(box[:4]) & page.rect
         if not rect.is_empty:
             raw.append((int(k), rect, box[4], value))
+    has_regions = bool(raw)
     if not raw:
         for k, value in data["ru"].items():
             b = pdf.Rect(data["items"][int(k)]["box"])
@@ -228,7 +335,10 @@ def scan_layout(page, data, regions):
                     raw.append((int(k), b, 1, value))
     records = []
     miss = []
+    rendered = []
+    obstacles = [box for _, box, _, _ in raw]
     for k, box, count, value in raw:
+        anchors = regions.get("anchors", {}).get(str(k))
         cell = count == "cell"
         step = box.height / (1 if cell else count)
         center = (
@@ -264,26 +374,80 @@ def scan_layout(page, data, regions):
         lines = []
         for j in range(38):
             size = base * 0.96**j
+            if anchors is not None and size < 6.5:
+                break
             t = contents(value, text, rect.width, FONTS[item["bold"]], size)
             lines = lines_for(t, item, rect, size)
             if lines:
                 break
         if not lines:
             miss.append((k, value))
+            checks["layout-fit"] += 1
             continue
-        bg = reverse_color(image, pdf.Rect(*(x * 2 for x in box)))
-        if min(bg) > 230:
-            bg = (255, 255, 255)
-        page.draw_rect(box, color=None, fill=tuple(c / 255 for c in bg))
-        color = (0.12, 0.10, 0.10) if sum(bg) > 385 else (1, 1, 1)
-        for r, line in lines:
-            if center:
+        if center:
+            for r, _ in lines:
                 dx = (page.rect.width - r.width) / 2 - r.x0
                 r.x0 += dx
                 r.x1 += dx
+        if anchors is not None:
+            safe = anchored_scan_masks(page, image, anchors, lines)
+            if not safe:
+                miss.append((k, value))
+                checks["layout-artwork"] += 1
+                continue
+            masks, fill = safe
+            for rect in masks:
+                page.draw_rect(rect, color=None, fill=fill)
+            color = (0.12, 0.10, 0.10)
+        else:
+            bg = reverse_color(image, pdf.Rect(*(x * 2 for x in box)))
+            if min(bg) > 230:
+                bg = (255, 255, 255)
+            page.draw_rect(box, color=None, fill=tuple(c / 255 for c in bg))
+            color = (0.12, 0.10, 0.10) if sum(bg) > 385 else (1, 1, 1)
+        for r, line in lines:
             draw(page, r.x0, r.y0 + size * 0.81, line, size, item["bold"], color, True)
         records.append([k, round(size, 3), [list(r) for r, _ in lines]])
-    return records, miss
+        if has_regions:
+            # A vision band can include blank gutters or unrelated text. Only
+            # words actually covered by its masks count as translated.
+            rendered.extend(masks if anchors is not None else [box + (-2, -2, 2, 2)])
+            obstacles.extend(r for r, _ in lines)
+    uncovered = []
+    if has_regions:
+        from .recovery import valid
+
+        ocr_boxes = [pdf.Rect(item["box"]) for item in data["items"]]
+        for key, value in data["ru"].items():
+            source = data["source"][key]
+            index = int(key)
+            item = data["items"][index]
+            covered = []
+            for bounds in item["words"] or [item["box"]]:
+                r = pdf.Rect(bounds)
+                center = pdf.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                covered.append(any(center in region for region in rendered))
+            if all(covered):
+                if covered_keys is not None:
+                    covered_keys.add(index)
+                continue
+            if normalize(value) == normalize(source) or not re.search("[А-Яа-яЁё]", value):
+                continue
+            if not any(covered) and valid(source, value):
+                result = restore_scan_text(
+                    page, image, item, normalize(value),
+                    obstacles + [r for i, r in enumerate(ocr_boxes) if i != index],
+                )
+                if result:
+                    size, rects = result
+                    obstacles.extend(rects)
+                    records.append(
+                        [len(boxes) + index, round(size, 3), [list(r) for r in rects]]
+                    )
+                    continue
+            uncovered.append(index)
+            checks["layout-fit"] += 1
+    return records, miss, uncovered
 
 
 def split_labels(items, boxes, changes):
@@ -298,12 +462,12 @@ def split_labels(items, boxes, changes):
             and a.intersects(b)
             and items[i]["text"].endswith(suffix)
         ):
-            if changes[i].lower().endswith(changes[i + 1].lower()):
-                changes[i] = changes[i][: -len(changes[i + 1])].strip()
-            elif "только" in changes[i].lower():
-                changes[i] = re.split("только", changes[i], flags=re.IGNORECASE)[
-                    0
-                ].strip()
+            # Only split an actual repeated translation. Guessing from a word
+            # such as «только» can silently remove a technical restriction.
+            repeated = re.search(r"(?<!\w)" + re.escape(changes[i + 1]) + r"$", changes[i], re.IGNORECASE)
+            if repeated is None or not (prefix := changes[i][:repeated.start()].strip()):
+                continue
+            changes[i] = prefix
             a.x1 = b.x0 - 4
             items[i]["color"] = 0x184769
             items[i]["size"] = min(9, a.height * 0.8)
@@ -387,6 +551,63 @@ def split_highlight(page, box, value, item):
             if first and last:
                 return size, first + last
     return None
+
+
+def plan_vertical(page, scratch, items, boxes, changes, reserve):
+    """Place isolated right-angle labels, never arbitrary diagonals or artwork."""
+    candidates = []
+    for i, value in changes.items():
+        item = items[i]
+        dx, dy = item.get("direction", (1, 0))
+        if abs(dx) > 0.01 or abs(dy) < 0.99 or item["size"] < 6.5:
+            continue
+        box = boxes[i]
+        if box.is_empty or not page.rect.contains(pdf.Rect(item["box"])):
+            continue
+        guard = box + (-0.75, -0.75, 0.75, 0.75)
+        if not page.rect.contains(guard) or any(
+            guard.intersects(other) for j, other in enumerate(reserve) if i != j
+        ):
+            continue
+        font = FONTS[item["bold"]]
+        text = normalize(value)
+        advance = font.text_length(text, fontsize=1)
+        height = font.ascender - font.descender
+        if advance <= 0 or height <= 0:
+            continue
+        size = min(item["size"], (box.height - 1) / advance, (box.width - 1) / height)
+        if size < 6.5:
+            continue
+        turn = 90 if dy < 0 else 270
+        length = advance * size
+        middle = (box.x0 + box.x1) / 2
+        offset = (font.ascender + font.descender) * size / 2
+        x = middle + offset if turn == 90 else middle - offset
+        top = (box.y0 + box.y1 - length) / 2
+        y = top + length if turn == 90 else top
+        half = height * size / 2
+        glyphs = pdf.Rect(middle - half, top, middle + half, top + length)
+        candidates.append((i, text, size, turn, x, y, glyphs, guard))
+    if not candidates:
+        return []
+
+    for i, *_ in candidates:
+        scratch.add_redact_annot(boxes[i], fill=False, cross_out=False)
+    scratch.apply_redactions(images=0, graphics=0)
+    winners = []
+    for i, text, size, turn, x, y, glyphs, guard in candidates:
+        pix = scratch.get_pixmap(matrix=pdf.Matrix(2, 2), colorspace=pdf.csRGB, clip=guard, annots=False)
+        if pix.width and pix.height and min(pix.samples) >= 239:
+            winners.append((i, text, size, turn, x, y, glyphs))
+    for i, *_ in winners:
+        page.add_redact_annot(boxes[i], fill=False, cross_out=False)
+    if winners:
+        page.apply_redactions(images=0, graphics=0)
+    records = []
+    for i, text, size, turn, x, y, glyphs in winners:
+        draw(page, x, y, text, size, items[i]["bold"], (0.12, 0.10, 0.10), True, rotate=turn)
+        records.append([i, round(size, 3), [list(glyphs)]])
+    return records
 
 
 def plan_page(page, scratch, data):
@@ -695,11 +916,24 @@ def plan_page(page, scratch, data):
                 True,
             )
         records.append([i, round(size, 3), [list(r) for r, _ in lines]])
-    return records, [(i, changes[i]) for i in changes if i not in plans]
+    if not data["ocr"]:
+        records.extend(plan_vertical(page, scratch, items, boxes, changes, reserve))
+    placed = {i for i, _, _ in records}
+    return records, [(i, changes[i]) for i in changes if i not in placed]
 
 
 def destinations(pg):
-    return Counter((link.get("page"), link.get("uri")) for link in pg.get_links())
+    def geometry(value):
+        if isinstance(value, (pdf.Point, pdf.Rect)):
+            return tuple(round(v, 2) for v in value)
+        return value
+
+    return Counter(
+        tuple(geometry(link.get(key)) for key in (
+            "kind", "from", "page", "to", "zoom", "uri", "file", "nameddest", "name",
+        ))
+        for link in pg.get_links()
+    )
 
 
 def validate(page, source, records):
@@ -711,7 +945,7 @@ def validate(page, source, records):
     text = page.get_text()
     if "\x00" in text:
         issues.append("font")
-    if not re.search("[А-Яа-я]", text):
+    if not re.search("[А-Яа-яЁё]", text):
         issues.append("no-cyrillic")
     lines = sorted(
         [(pdf.Rect(r), i) for i, _, rects in records for r in rects],
@@ -730,8 +964,23 @@ def validate(page, source, records):
 
 def compose_one(job, *, partial=False, tick=None):
     src, cache, out = job
+    if src.resolve() == out.resolve():
+        raise ValueError("Исходный PDF нельзя заменять результатом.")
+    with staged_output(out) as staged:
+        report = _compose_staged(src, cache, staged, partial, tick)
+    print(src.name, len(report), sum(len(x["blocks"]) for x in report),
+          sum(len(x["miss"]) for x in report), flush=True)
+    return report
+
+
+def _compose_staged(src, cache, tmp, partial, tick):
+    from .auto import visible_scan_image
+    from .recovery import translation_issue, valid
+
     folder = directory(src, cache)
     report = []
+    scans_to_review = set()
+    ocr_without_text = set()
     with pdf.open(src) as doc, pdf.open(src) as scratch:
         annotations = []
         for pg in doc:
@@ -743,16 +992,55 @@ def compose_one(job, *, partial=False, tick=None):
             d = json.loads((folder / f"{n:04}.json").read_text(encoding="utf8"))
             if not partial and not d.get("done"):
                 raise ValueError(f"Incomplete page {n}")
-            missing = [int(k) for k in d["source"] if not d["ru"].get(k)]
-            for k in missing:
+            diagnostics = Counter()
+            checks = d.get("translation_checks", {})
+            if not isinstance(checks, dict):
+                checks = {}
+            known_checks = ("technical-values", "critical-wording", "invalid-translation")
+            accepted = {}
+            unverified = {}
+            for k, text in d["source"].items():
+                candidate = d["ru"].get(k)
+                if candidate is None or (isinstance(candidate, str) and not candidate.strip()):
+                    reason = checks.get(k)
+                    unverified[int(k)] = reason if reason in known_checks else "translation-missing"
+                elif reason := translation_issue(text, candidate):
+                    unverified[int(k)] = reason
+                else:
+                    accepted[k] = candidate
+            d["ru"] = accepted
+            d["revised"] = {
+                k: value for k, value in d.get("revised", {}).items()
+                if k in d["ru"] and valid(d["source"][k], value)
+            }
+            for k in unverified:
                 d["ru"][str(k)] = d["source"][str(k)]
+            if d["ocr"] and not d["source"]:
+                ocr_without_text.add(n)
             segments = folder / f"{n:04}.regions"
+            regions = None
             if d["ocr"] and segments.exists():
-                records, miss = scan_layout(
-                    page, d, json.loads(segments.read_text(encoding="utf8"))
-                )
+                from .auto_scan import read_scan_regions
+
+                regions = read_scan_regions(segments, page, d)
+                if regions["rejected"]:
+                    scans_to_review.add(n)
+                diagnostics.update(regions.get("issues", ()) or (["scan-response"] if regions["rejected"] else ()))
+            if regions and regions["values"]:
+                covered = set()
+                records, miss, uncovered = scan_layout(page, d, regions, checks=diagnostics, covered_keys=covered)
             else:
                 records, miss = plan_page(page, scratch[n - 1], d)
+                covered = {index for index, _, _ in records}
+                uncovered = []
+                if miss:
+                    diagnostics["layout-fit"] += len(miss)
+            for index in covered:
+                unverified.pop(index, None)
+            diagnostics.update(unverified.values())
+            missing = sorted(set(unverified) | set(uncovered))
+            if missing and not partial:
+                raise ValueError(f'На странице {n} есть непроверенные фрагменты перевода.')
             report.append(
                 {
                     "page": n,
@@ -760,6 +1048,8 @@ def compose_one(job, *, partial=False, tick=None):
                     "miss": miss,
                     "ocr": d["ocr"],
                     "missing": missing,
+                    "incomplete": bool(missing or miss),
+                    "diagnostics": diagnostics,
                 }
             )
             if tick:
@@ -767,17 +1057,26 @@ def compose_one(job, *, partial=False, tick=None):
         for i, annots in enumerate(annotations):
             if annots:
                 doc.xref_set_key(doc[i].xref, "Annots", annots)
-        tmp = out.with_suffix(".part.pdf")
         doc.save(tmp, garbage=3, deflate=True)
     with pdf.open(src) as orig, pdf.open(tmp) as final:
         for a, b, row in zip(orig, final, report, strict=True):
             row["issues"] = validate(b, a, row["blocks"])
-            images = [
-                pdf.Rect(g["bbox"])
-                for g in a.get_image_info()
-                if pdf.Rect(g["bbox"]).get_area() < 0.65 * a.rect.get_area()
-            ]
+            if "links" in row["issues"]:
+                raise ValueError(f'Изменились ссылки на странице {row["page"]}; PDF не сохранён.')
+            if row["page"] in scans_to_review:
+                row["issues"].append("scan-region-review")
+            image_boxes = [pdf.Rect(g["bbox"]) for g in a.get_image_info()]
+            images = [r for r in image_boxes if r.get_area() < 0.65 * a.rect.get_area()]
+            checks = row["diagnostics"]
+            if row["page"] in ocr_without_text and visible_scan_image(a, has_images=bool(image_boxes)):
+                checks["ocr-no-text"] += 1
+            for issue in row["issues"]:
+                if isinstance(issue, list) and issue[0] == "overlap":
+                    checks["layout-overlap"] += 1
             row["small"] = [i for i, size, _ in row["blocks"] if size < 5]
+            if row["small"]:
+                checks["layout-font"] += len(row["small"])
+            row["diagnostics"] = dict(sorted(checks.items()))
             row["image_candidates"] = [
                 i
                 for i, _, lines in row["blocks"]
@@ -788,20 +1087,21 @@ def compose_one(job, *, partial=False, tick=None):
                 )
             ]
     write(folder / "result.layout", report)
-    tmp.replace(out)
-    print(
-        src.name,
-        len(report),
-        sum(len(x["blocks"]) for x in report),
-        sum(len(x["miss"]) for x in report),
-        flush=True,
-    )
     return report
 
 
+def batch_outputs(sources, output):
+    paths = [output / (s.stem + "_RU.pdf") for s in sources]
+    targets = {p.resolve() for p in paths}
+    if len(targets) != len(paths) or targets.intersection(s.resolve() for s in sources):
+        raise ValueError("Имена результатов пересекаются с другими PDF. Выберите отдельную выходную папку.")
+    return paths
+
+
 def compose_auto(sources, root, output, workers):
+    paths = batch_outputs(sources, output)
     output.mkdir(exist_ok=True, parents=True)
-    jobs = [(s, root, output / (s.stem + "_RU.pdf")) for s in sources]
+    jobs = [(s, root, target) for s, target in zip(sources, paths, strict=True)]
     with ProcessPoolExecutor(min(workers, len(jobs))) as pool:
         results = list(pool.map(compose_one, jobs))
     write(

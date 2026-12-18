@@ -3,12 +3,13 @@
 import base64
 import itertools
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy as np
 import pymupdf as pdf
 
 from .archive import ask, directory, write
+from .scan_regions import clean_value, read_scan_regions  # Public validation at render time.
 
 
 def runs(bits):
@@ -97,19 +98,28 @@ def segment_translate(client, job):
             },
         },
     ]
-    vals, usage = ask(client, PROMPT, payload, "gpt-6.1-terra")
-    values = {
-        k: v
-        for k, v in vals.items()
-        if k in coords and isinstance(v, str) and v.strip()
-    }
-    write(path, {"boxes": boxes, "values": values, "usage": usage})
+    # A structurally bad paid reply is not a request for another automatic
+    # purchase; let the independently cached OCR text drive this page instead.
+    try:
+        vals, usage = ask(client, PROMPT, payload, "gpt-6.1-terra")
+    except (ValueError, KeyError, IndexError, TypeError):
+        vals, usage = None, {}
+    rejected = not isinstance(vals, dict)
+    values = {}
+    if isinstance(vals, dict):
+        for key, original in vals.items():
+            value = clean_value(original)
+            if key not in coords or value is None:
+                rejected = True
+                continue
+            values[key] = value
+    write(path, {"boxes": boxes, "values": values, "usage": usage, "rejected": rejected})
     print(path.stem, len(boxes), len(values), flush=True)
 
 
 def segments(client, sources, root, workers):
     with ThreadPoolExecutor(workers) as pool:
-        tasks = []
+        pending = set()
         for src in sources:
             folder = directory(src, root)
             with pdf.open(src) as doc:
@@ -124,12 +134,18 @@ def segments(client, sources, root, workers):
                         img = page.get_pixmap(matrix=pdf.Matrix(scale, scale)).tobytes(
                             "png"
                         )
-                        tasks.append(
+                        pending.add(
                             pool.submit(
                                 segment_translate,
                                 client,
                                 (path, img, boxes, page.rect.width, page.rect.height),
                             )
                         )
-        for task in tasks:
+                        # A queued call owns its full PNG. Apply backpressure before
+                        # rendering another page instead of buffering the whole manual.
+                        if len(pending) >= workers:
+                            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                            for task in done:
+                                task.result()
+        for task in pending:
             task.result()

@@ -53,13 +53,17 @@ class AutoBotTests(unittest.IsolatedAsyncioTestCase):
             raw = doc.tobytes()
         outputs = []
         finished = asyncio.Event()
+        downloads = 0
 
         async def send(file, **kwargs):
             with pdf.open(file.path) as result:
                 outputs.append((file.filename, result[0].get_text().strip()))
 
         async def download(_, destination, **kwargs):
-            destination.write_bytes(raw)
+            nonlocal downloads
+            downloads += 1
+            self.assertFalse(destination.exists())
+            destination.write_bytes(raw[:-1] if downloads == 1 else raw)
 
         telegram = SimpleNamespace(
             get_file=AsyncMock(return_value=SimpleNamespace(file_path="test")),
@@ -85,6 +89,10 @@ class AutoBotTests(unittest.IsolatedAsyncioTestCase):
             finished.set()
 
         async def poll(dp, *args, **kwargs):
+            start = next(h.callback for h in dp.message.handlers if h.callback.__name__ == "start")
+            await start(m)
+            self.assertIn("AI FunPay", m.answer.await_args.args[0])
+            self.assertIn("списывать средства", m.answer.await_args.args[0])
             receive = next(
                 h.callback
                 for h in dp.message.handlers
@@ -109,6 +117,7 @@ class AutoBotTests(unittest.IsolatedAsyncioTestCase):
                     "TELEGRAM_PROXY_URL": "",
                     "TELEGRAM_LOCAL_API_URL": "",
                 },
+                clear=True,
             ),
             patch.object(bot, "load_dotenv"),
             patch.object(bot, "_create_bot", return_value=telegram),
@@ -126,6 +135,7 @@ class AutoBotTests(unittest.IsolatedAsyncioTestCase):
         ):
             await bot.run()
             self.assertEqual(outputs, [("test_RU.pdf", "Подключите инструмент.")] * 2)
+            self.assertEqual(downloads, 3)
             gateway.assert_called_once()
             self.assertTrue(
                 all("reply_markup" in a.kwargs for a in m.answer.await_args_list)
