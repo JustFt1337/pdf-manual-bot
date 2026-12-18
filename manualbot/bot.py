@@ -3,6 +3,7 @@ from time import monotonic
 import logging
 import os
 import re
+import sqlite3
 from concurrent.futures import ProcessPoolExecutor
 from functools import partial
 from multiprocessing import get_context
@@ -18,7 +19,8 @@ from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.filters.command import CommandObject
+from aiogram.types import CallbackQuery, FSInputFile, LinkPreviewOptions, Message
 from dotenv import load_dotenv
 
 from .full_api import FullAPI, SourceFirstPaused, SourceFirstTransport, VisionProfile
@@ -26,7 +28,8 @@ from .full_edition import estimate_preflight, execute, prepare_source
 from .scoped_translation import source_signature
 from .telegram_ui import confirmation_keyboard, edition_confirmation, stage_metrics
 from .progress import Progress
-from .settings import ApiSettings, LOCAL_EDITION_OUTPUT_BYTES, MAX_SOURCE_BYTES, ROOT, TELEGRAM_CLOUD_DOWNLOAD_BYTES, bot_data_dir
+from .preferences import PreferenceStore, footer_command
+from .settings import ApiSettings, Footer, LOCAL_EDITION_OUTPUT_BYTES, MAX_OUTPUT, MAX_SOURCE_BYTES, ROOT, TELEGRAM_CLOUD_DOWNLOAD_BYTES, bot_data_dir
 
 
 class TelegramDownloadError(ValueError):
@@ -189,6 +192,14 @@ async def run():
     data_dir = bot_data_dir(ROOT)
     work = data_dir / 'jobs'
     work.mkdir(parents=True, exist_ok=True)
+    preferences = None
+
+    def preference_store():
+        nonlocal preferences
+        if preferences is None:
+            preferences = PreferenceStore(data_dir / 'preferences.sqlite3')
+        return preferences
+
     dp = Dispatcher()
     local_base = os.getenv('TELEGRAM_LOCAL_API_URL', '').strip()
     local_api = _local_telegram_api(local_base) if local_base else None
@@ -238,12 +249,32 @@ async def run():
             await m.answer('📖 <b>Перевод инструкций</b>\n\nОтправьте PDF на английском. Верну русский файл '
                            f'с исходной вёрсткой. До {download_limit // 1_000_000} МБ{page_limit}.\n\n'
                            'Перевод начинается сразу: текст и часть изображений сканов передаются '
-                           'во внешний сервис AI FunPay. Запросы могут списывать средства с баланса.',
+                           'во внешний сервис AI FunPay. Запросы могут списывать средства с баланса.\n\n'
+                           'Настроить подпись со ссылкой: /footer',
                            parse_mode='HTML',reply_markup=menu())
             return
         await m.answer('Пришлите PDF как документ (до 20 МБ). Бот проверит его на месте и попросит '
                        'один раз подтвердить обработку всего файла выбранным сервисом. После перевода '
-                       'и визуальной сверки вы получите один русский PDF или причину остановки.')
+                       'и визуальной сверки вы получите один русский PDF или причину остановки. '
+                       'Настроить подпись со ссылкой: /footer')
+
+    @dp.message(Command('footer'))
+    async def set_footer(m: Message, command: CommandObject):
+        try:
+            footer = footer_command(preference_store(), m.from_user.id, command.args).active_footer
+        except ValueError as exc:
+            answer = str(exc)
+        except sqlite3.Error as exc:
+            logging.getLogger('manualbot').warning('footer preferences unavailable: %s', type(exc).__name__)
+            answer = 'Не удалось прочитать или сохранить футер. Попробуйте позже.'
+        else:
+            answer = f'Футер: {footer.label} → {footer.url}' if footer.url else 'Футер выключен.'
+            if not (command.args or '').strip():
+                answer += ('\n\n/footer https://example.org Подпись — сохранить и включить\n'
+                           '/footer saved — включить сохранённый\n'
+                           '/footer example — включить пример\n'
+                           '/footer off — выключить')
+        await m.answer(answer, link_preview_options=LinkPreviewOptions(is_disabled=True))
 
     @dp.callback_query(F.data.startswith('pdf:'))
     async def approve(callback: CallbackQuery):
@@ -315,6 +346,11 @@ async def run():
         if len(pending) >= 3:
             await m.answer('Все места в очереди заняты. Попробуйте позже.')
             return
+        try:
+            footer = preference_store().get(uid).active_footer
+        except (sqlite3.Error, ValueError) as exc:
+            logging.getLogger('manualbot').warning('footer preferences unavailable: %s', type(exc).__name__)
+            footer = Footer()
         progress = Progress(d.file_name or 'Инструкция.pdf', uuid4().hex[:8])
         progress.simple = automatic
         if automatic:
@@ -323,7 +359,7 @@ async def run():
             progress.set(0, 'Скачиваю PDF из Telegram', 'Пока ничего не отправляю в API.')
         failed_jobs.pop(uid, None)
         pending[uid] = progress
-        task = asyncio.create_task(run_job(m, progress))
+        task = asyncio.create_task(run_job(m, progress, footer))
         jobs.add(task)
         task.add_done_callback(jobs.discard)
         return True
@@ -421,7 +457,7 @@ async def run():
                 except (TelegramAPIError, TimeoutError):
                     pass
 
-    async def process(m, progress, confirmation_status):
+    async def process(m, progress, confirmation_status, footer):
         with TemporaryDirectory(dir=work) as directory:
             directory = Path(directory)
             source, output = directory / 'input.pdf', directory / 'edition.pdf'
@@ -436,14 +472,13 @@ async def run():
                 raise ValueError('Размер скачанного PDF не совпадает с данными Telegram.')
             if automatic:
                 from .auto_bot import deliver_auto
-                from .settings import MAX_OUTPUT
                 confirmation_status.set_result(None)
                 progress.set(10, 'В очереди')
                 async with translation_slot:
                     retryable = await deliver_auto(m, progress, run_pdf, source, output,
                                        data_dir / 'auto-telegram' / str(m.from_user.id), funpay_key,
                                        2_000_000_000 if local_api or large else MAX_OUTPUT, transfer if large else None,
-                                       max_pages=max_pages, max_requests=max_requests)
+                                       max_pages=max_pages, max_requests=max_requests, footer=footer)
                     if retryable:
                         failed_jobs[m.from_user.id] = (progress.job_id, m)
                     else:
@@ -512,6 +547,11 @@ async def run():
             detail = (f'Учтено страниц: {size["pages"]} · переведено фрагментов: {result["fragments"]} · '
                       f'подтверждённых дублей исключено: {result["duplicates"]} · '
                       f'некритических замечаний: {result["notes"]}.')
+            if footer.url:
+                from .footer_pdf import apply_footer
+
+                stamped = await run_pdf(apply_footer, output, footer, getattr(meter, 'output_limit', MAX_OUTPUT))
+                detail += '\n' + stamped.note
             caption = 'Русское издание'
             if selected != 'edition':
                 caption += f' · эксперимент {meter.profile.model}'
@@ -519,12 +559,12 @@ async def run():
             progress.set(100, 'Русское издание готово', detail + f' Обработка: {monotonic() - started:.1f} с.',
                          outcome='success')
 
-    async def run_job(m, progress):
+    async def run_job(m, progress, footer):
         confirmation_status = loop.create_future()
         publisher = asyncio.create_task(publish_job(m, progress, confirmation_status))
         uid = m.from_user.id
         try:
-            await process(m, progress, confirmation_status)
+            await process(m, progress, confirmation_status, footer)
         except Exception as exc:
             text = (str(exc)[:500] if isinstance(exc, ValueError) else
                     'Сбой обработки или отправки. Проверенный PDF не выдан.')

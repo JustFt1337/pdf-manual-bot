@@ -243,7 +243,7 @@ def translate_upload(source, cache, jobs, key, max_requests=None):
     return result("unavailable")
 
 
-def _assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="", max_requests=None):
+def _assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="", max_requests=None, footer=None):
     limited = reason == "request-limit"
     rows = compose_one(
         (source, cache, output),
@@ -288,6 +288,10 @@ def _assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="
         notes.append(LIMIT_NOTE)
     if reason == "unavailable":
         notes.append("Сервис перевода временно недоступен.")
+    if has_translation and footer and footer.url:
+        from .footer_pdf import apply_footer
+
+        notes.append(apply_footer(output, footer, limit).note)
     report = _summary(len(rows), causes, has_translation and partial, notes)
     if not has_translation:
         if limited:
@@ -296,14 +300,14 @@ def _assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="
     return report
 
 
-def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="", max_requests=None):
+def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="", max_requests=None, footer=None):
     """Compatibility wrapper for callers that only need the human-readable detail."""
-    return _assemble_upload(source, cache, output, limit, key, jobs, reason, max_requests).detail
+    return _assemble_upload(source, cache, output, limit, key, jobs, reason, max_requests, footer).detail
 
 
 async def deliver_auto(
     m, progress, run_pdf, source, output, cache, key, limit=MAX_OUTPUT, transfer=None,
-    *, max_pages=None, max_requests=None
+    *, max_pages=None, max_requests=None, footer=None
 ):
     watcher = asyncio.create_task(watch(source, progress))
     try:
@@ -330,7 +334,7 @@ async def deliver_auto(
         progress.set(70, "Собираю PDF")
         remaining = max_requests - attempts if max_requests is not None else None
         report = await run_pdf(
-            _assemble_upload, source, cache, output, limit, key, jobs, reason, remaining
+            _assemble_upload, source, cache, output, limit, key, jobs, reason, remaining, footer
         )
     except RequestLimitReached as exc:
         reason_detail = str(exc) or LIMIT_NOTE

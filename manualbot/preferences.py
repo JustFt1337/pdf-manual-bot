@@ -45,3 +45,14 @@ class PreferenceStore:
                 custom_url=excluded.custom_url, custom_label=excluded.custom_label''',
                 (user_id,mode,custom.url,custom.label))
         return Preferences(mode,custom)
+
+
+def footer_command(store, user_id, args):
+    args = (args or '').strip()
+    if not args:
+        return store.get(user_id)
+    if args.lower() in ('off', 'example', 'saved'):
+        return store.set_footer(user_id, args.lower())
+    fields = args.split(maxsplit=1)
+    custom = Footer(fields[0], fields[1] if len(fields) == 2 else '')
+    return store.set_footer(user_id, 'saved', custom)
