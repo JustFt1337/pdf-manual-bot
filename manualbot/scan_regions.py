@@ -7,8 +7,8 @@ from collections import defaultdict
 
 import pymupdf as pdf
 
+from .recovery import translation_issue
 from .technical_notation import compact_digit_groups
-from .recovery import valid as valid_translation
 
 
 # A folio, numeric table entry or bare electrical rating is not evidence for
@@ -28,10 +28,19 @@ def _looks_like_prose(source):
     return any(s and not _UNIT_SYMBOL.fullmatch(s) for s in symbols)
 
 
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate scan checkpoint key")
+        result[key] = value
+    return result
+
+
 def _json(path, maximum):
     if path.stat().st_size > maximum:
         raise ValueError("Oversized scan checkpoint")
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
 
 
 def clean_value(value):
@@ -90,7 +99,7 @@ def _anchor(rect, index):
     area = rect + (-1.5, -1.5, 1.5, 1.5)
     ids = {i for band in range(math.floor(area.y0 / 32), math.floor(area.y1 / 32) + 1)
            for i in buckets.get(band, ())}
-    selected, masks = [], []
+    selected, masks, anchors = [], [], []
     ink_boxes = 0.0
     for i in sorted(ids):
         word, text, footprints = words[i]
@@ -102,82 +111,105 @@ def _anchor(rect, index):
             # boxes may be whitened, and none may straddle the candidate.
             local = [r & rect for r in footprints]
             if any(q.get_area() < 0.6 * p.get_area() for p, q in zip(footprints, local, strict=True)):
-                return "", []
+                return "", [], []
             selected.append(text)
+            anchors.append(i)
             masks.extend(list(q) for q in local)
             ink_boxes += sum(q.get_area() for q in local)
         elif fraction > 0.25:
-            return "", []
+            return "", [], []
     # Never use a few distant OCR words to justify washing out most of a figure.
-    return (" ".join(selected), masks) if ink_boxes >= 0.04 * rect.get_area() else ("", [])
+    return (" ".join(selected), masks, anchors) if ink_boxes >= 0.04 * rect.get_area() else ("", [], [])
 
 
 def read_scan_regions(path, page, data):
-    """Return sanitized, compactly indexed boxes/values; rejected requests a QA warning."""
-    result = {"boxes": [], "values": {}, "anchors": {}, "rejected": False}
+    """Return trusted overlays and sorted, page-level issue codes (never reply text)."""
+    result = {"boxes": [], "values": {}, "anchors": {}, "rejected": True, "issues": ["scan-input"]}
     try:
         raw = _json(path, 8_000_000)
     except (OSError, ValueError, RecursionError):
-        return {**result, "rejected": True}
+        return result
     if not isinstance(raw, dict):
-        return {**result, "rejected": True}
+        return result
     boxes, values = raw.get("boxes"), raw.get("values")
     if not isinstance(boxes, list) or not isinstance(values, dict) or len(boxes) > 4000:
-        return {**result, "rejected": True}
-    result["rejected"] = raw.get("rejected") is True
-    index = _ocr_index(path, data)
+        return result
+    issues = {"scan-response"} if raw.get("rejected") is True else set()
+    index = _ocr_index(path, data) if values else None
     accepted = []
     bounds = page.rect
     for key, value in values.items():
         if not isinstance(key, str) or not re.fullmatch(r"0|[1-9][0-9]{0,3}", key) or int(key) >= len(boxes):
-            result["rejected"] = True
+            issues.add("scan-response")
             continue
         box = boxes[int(key)]
         if not isinstance(box, list) or len(box) != 5:
-            result["rejected"] = True
+            issues.add("scan-geometry")
             continue
         r = _rect(box[:4])
         count = box[4]
-        if (r is None or not (bounds + (-1,-1,1,1)).contains(r)
+        if (r is None or not (bounds + (-1, -1, 1, 1)).contains(r)
                 or not (count == "cell" or type(count) is int and 1 <= count <= 512)):
-            result["rejected"] = True
+            issues.add("scan-geometry")
             continue
         r &= bounds
         if r.is_empty:
-            result["rejected"] = True
+            issues.add("scan-geometry")
             continue
-        source, masks = _anchor(r, index)
         target = clean_value(value)
-        if source and target == " ".join(source.split()):
-            continue  # Untranslated labels should not be painted over.
-        if (not source or not target or not _looks_like_prose(source)
-                or not re.search("[А-Яа-яЁё]", target)
-                or len(target) > max(96, 4 * len(source))
-                or (len(source) >= 80 and len(target) < len(source) * 0.25)
-                or not valid_translation(source, target)):
-            result["rejected"] = True
+        if not target:
+            issues.add("scan-response")
             continue
-        accepted.append((r, count, target, masks))
+        source, masks, anchor_ids = _anchor(r, index)
+        if source and target == clean_value(source):
+            continue  # Untranslated labels should not be painted over.
+        if not source or not _looks_like_prose(source):
+            issues.add("ocr-evidence")
+            continue
+        issue = translation_issue(source, target)
+        if issue in {"technical-values", "critical-wording"}:
+            issues.add(issue)
+            continue
+        if (issue or not re.search("[А-Яа-яЁё]", target)
+                or len(target) > max(96, 4 * len(source))
+                or (len(source) >= 80 and len(target) < len(source) * 0.25)):
+            issues.add("scan-response")
+            continue
+        accepted.append((r, count, target, masks, anchor_ids))
 
     # Neither overlay can be trusted to erase shared source text or artwork.
     blocked = set()
+    # Even small overlaps can reuse an entire short OCR word or a narrow
+    # table cell. With multiple claims, neither translation has independent
+    # evidence for masking that source.
+    seen = {}
+    for pos, (_, _, _, _, anchor_ids) in enumerate(accepted):
+        for anchor in anchor_ids:
+            first = seen.setdefault(anchor, pos)
+            if first != pos:
+                blocked.update((first, pos))
+                issues.add("ocr-evidence")
+
     active = []
+    geometry_blocked = set()
     for pos in sorted(range(len(accepted)), key=lambda i: accepted[i][0].y0):
         r = accepted[pos][0]
         active = [i for i in active if accepted[i][0].y1 > r.y0]
         for other in active:
             b = accepted[other][0]
-            if b.x1 <= r.x0 or r.x1 <= b.x0 or (pos in blocked and other in blocked):
+            if b.x1 <= r.x0 or r.x1 <= b.x0 or (pos in geometry_blocked and other in geometry_blocked):
                 continue
             if (r & b).get_area() > 0.08 * min(r.get_area(), b.get_area()):
-                blocked.update((pos, other))
+                geometry_blocked.update((pos, other))
+                issues.add("scan-geometry")
         active.append(pos)
-    for pos, (r, count, value, masks) in enumerate(accepted):
-        if pos in blocked:
-            result["rejected"] = True
+    for pos, (r, count, value, masks, _) in enumerate(accepted):
+        if pos in blocked or pos in geometry_blocked:
             continue
         key = str(len(result["boxes"]))
         result["boxes"].append([*r, count])
         result["values"][key] = value
         result["anchors"][key] = masks
+    result["issues"] = sorted(issues)
+    result["rejected"] = bool(issues)
     return result

@@ -39,22 +39,25 @@ class VisionIntegrityTests(unittest.TestCase):
     def test_bad_rating_does_not_hide_good_region(self):
         result = self.read({"boxes": self.boxes, "values": {"0": "Ток 5 А", "1": "Громкость"}})
         self.assertTrue(result["rejected"])
+        self.assertEqual(result["issues"], ["technical-values"])
         self.assertEqual(list(result["values"].values()), ["Громкость"])
         self.assertEqual(result["boxes"][0][:4], self.boxes[1][:4])
         good = self.read({"boxes": self.boxes, "values": {"0": "Ток 5 мА", "1": "Громкость"}})
         self.assertFalse(good["rejected"])
+        self.assertEqual(good["issues"], [])
         self.assertEqual(len(good["values"]), 2)
 
     def test_empty_geometry_bisected_word_and_overlapping_regions_abstain(self):
         examples = (
-            [[155, 90, 190, 100, 1]],                   # no source words
-            [[12, 10, 22, 25, 1]],                     # cuts "Use" in half
-            [[10, 45, 80, 60, 1], [11, 45, 81, 60, 1]], # both cover "Volume"
+            ([[155, 90, 190, 100, 1]], ["ocr-evidence"]),  # No source words.
+            ([[12, 10, 22, 25, 1]], ["ocr-evidence"]),    # Cuts a word in half.
+            ([[10, 45, 80, 60, 1], [11, 45, 81, 60, 1]], ["ocr-evidence", "scan-geometry"]),
         )
-        for boxes in examples:
+        for boxes, issues in examples:
             with self.subTest(boxes=boxes):
                 result = self.read({"boxes": boxes, "values": {str(i): "Громкость" for i in range(len(boxes))}})
                 self.assertTrue(result["rejected"])
+                self.assertEqual(result["issues"], issues)
                 self.assertFalse(result["values"])
 
     def test_old_item_only_cache_works_when_it_has_one_complete_anchor(self):
@@ -65,16 +68,24 @@ class VisionIntegrityTests(unittest.TestCase):
         self.assertEqual(result["values"], {"0": "Ток 5 мА"})
 
     def test_malformed_cache_can_never_be_used_as_an_index_or_size(self):
-        for record in ([], {}, {"boxes": [self.boxes[0]], "values": {"-1": "Ток 5 мА"}},
-                       {"boxes": [[10, 10, 110, 30, 0]], "values": {"0": "Ток 5 мА"}},
-                       {"boxes": [[10, 10, float("nan"), 30, 1]], "values": {"0": "Ток 5 мА"}},
-                       {"boxes": self.boxes, "values": {"0": "Ток 5 мА\u202e"}}):
+        examples = (
+            ([], "scan-input"),
+            ({}, "scan-input"),
+            ({"boxes": [self.boxes[0]], "values": {"-1": "Ток 5 мА"}}, "scan-response"),
+            ({"boxes": [[10, 10, 110, 30, 0]], "values": {"0": "Ток 5 мА"}}, "scan-geometry"),
+            ({"boxes": [[10, 10, float("nan"), 30, 1]], "values": {"0": "Ток 5 мА"}}, "scan-geometry"),
+            ({"boxes": self.boxes, "values": {"0": "Ток 5 мА\u202e"}}, "scan-response"),
+        )
+        for record, issue in examples:
             with self.subTest(record=record):
                 result = self.read(record)
                 self.assertTrue(result["rejected"])
+                self.assertEqual(result["issues"], [issue])
                 self.assertFalse(result["values"])
         self.path.write_bytes(b"{")
-        self.assertTrue(read_scan_regions(self.path, self.page, self.data)["rejected"])
+        result = read_scan_regions(self.path, self.page, self.data)
+        self.assertTrue(result["rejected"])
+        self.assertEqual(result["issues"], ["scan-input"])
 
     def test_invalid_paid_response_is_checkpointed_for_ocr_fallback(self):
         job = (self.path, b"synthetic raster", self.boxes, 250, 180)
@@ -83,6 +94,7 @@ class VisionIntegrityTests(unittest.TestCase):
             ask.assert_called_once()
         result = read_scan_regions(self.path, self.page, self.data)
         self.assertTrue(result["rejected"])
+        self.assertEqual(result["issues"], ["scan-response"])
         self.assertFalse(result["values"])
 
     def test_gateway_errors_still_follow_top_level_transport_policy(self):
@@ -98,6 +110,7 @@ class VisionIntegrityTests(unittest.TestCase):
         self.path.with_suffix(".words").write_text(json.dumps(self.words))
         bad = self.read({"boxes": self.boxes, "values": {"0": "Используйте 5 мА", "1": "Громкость"}})
         self.assertTrue(bad["rejected"])
+        self.assertEqual(bad["issues"], ["critical-wording"])
         self.assertEqual(bad["anchors"], {"0": [self.words[-1][:4]]})
         good = self.read({"boxes": self.boxes, "values": {"0": "Никогда не используйте 5 мА"}})
         self.assertFalse(good["rejected"])
@@ -136,6 +149,9 @@ class VisionIntegrityTests(unittest.TestCase):
         }))
         row, = compose_one((src, cache, out), partial=True)
         self.assertIn("scan-region-review", row["issues"])
+        self.assertGreaterEqual(row["diagnostics"].get("technical-values", 0), 1)
+        self.assertNotIn("ocr-evidence", row["diagnostics"])
+        self.assertFalse(row["incomplete"])  # Independent OCR replacement succeeded.
         with pdf.open(out) as final:
             self.assertNotIn("Ток 5 А", final[0].get_text())
             self.assertIn("Громкость", final[0].get_text())
@@ -155,3 +171,42 @@ class VisionIntegrityTests(unittest.TestCase):
         result = self.read({"boxes": self.boxes[:1], "values": {"0": "Используйте 5 мА"}})
         self.assertFalse(result["rejected"])
         self.assertEqual(result["anchors"], {"0": parts})
+
+    def test_small_region_overlap_cannot_share_even_one_source_word(self):
+        words = [
+            [20, 12, 42, 23, "Use"],
+            [115, 12, 121, 23, "OK"],
+            [172, 12, 215, 23, "Volume"],
+        ]
+        self.path.with_suffix(".words").write_text(json.dumps(words))
+        boxes = [[10, 10, 122, 42, 1], [114, 10, 230, 42, 1]]
+        left, right = (pdf.Rect(b[:4]) for b in boxes)
+        self.assertLess((left & right).get_area(), 0.08 * min(left.get_area(), right.get_area()))
+        result = self.read({"boxes": boxes, "values": {"0": "Используйте OK", "1": "Громкость OK"}})
+        self.assertTrue(result["rejected"])
+        self.assertEqual(result["issues"], ["ocr-evidence"])
+        self.assertFalse(result["values"])
+        self.assertFalse(result["anchors"])
+        for key, value in (("0", "Используйте OK"), ("1", "Громкость OK")):
+            alone = self.read({"boxes": boxes, "values": {key: value}})
+            self.assertEqual(alone["issues"], [])
+            self.assertEqual(alone["values"], {"0": value})
+
+    def test_duplicate_checkpoint_keys_do_not_silently_replace_a_region(self):
+        self.path.write_text(
+            '{"boxes": [[10, 10, 120, 25, 1]], "values": {"0": "Ток 5 А", "0": "Ток 5 мА"}}',
+            encoding="utf-8",
+        )
+        result = read_scan_regions(self.path, self.page, self.data)
+        self.assertTrue(result["rejected"])
+        self.assertEqual(result["issues"], ["scan-input"])
+        self.assertFalse(result["values"])
+
+    def test_page_reasons_are_deduplicated_and_never_come_from_saved_issue_text(self):
+        boxes = self.boxes + [[155, 90, 190, 100, 1]]
+        result = self.read({
+            "boxes": boxes, "values": {"0": "Ток 5 А", "1": "Громкость", "2": "Текст", "10": None},
+            "rejected": True, "issues": ["untrusted"],
+        })
+        self.assertEqual(result["issues"], ["ocr-evidence", "scan-response", "technical-values"])
+        self.assertEqual(result["values"], {"0": "Громкость"})

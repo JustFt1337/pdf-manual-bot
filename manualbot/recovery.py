@@ -107,14 +107,15 @@ class Recovery:
             words = text.split()
             parts = [" ".join(words[i : i + 50]) for i in range(0, len(words), 50)]
         if len(parts) < 2 or len(parts) > 20:
-            return None
+            return None, None
         out = []
         for part in parts:
             reply, _ = self.call({"0": part}, attempt)
-            if not valid(part, reply.get("0")):
-                return None
+            issue = translation_issue(part, reply.get("0"))
+            if issue:
+                return None, issue
             out.append(reply["0"].strip())
-        return " ".join(out)
+        return " ".join(out), None
 
 
 # Catch obviously untranslated short instructions, but leave isolated/uppercase
@@ -132,25 +133,63 @@ _EXPLICIT_SWITCH = re.compile(
 )
 
 
-def valid(src, value):
+def translation_issue(src, target):
+    """Classify a rejected candidate without persisting the rejected text."""
     if (
-        not isinstance(value, str)
-        or not value.strip()
-        or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)
-        or not preserves_technical_values(src, value)
+        not isinstance(src, str)
+        or not isinstance(target, str)
+        or not target.strip()
+        or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", target)
     ):
-        return False
-    if (EN_PROHIBITION.search(src) or _EXTRA_NEGATION.search(src)) and not RU_NEGATION.search(value):
-        return False
-    labels = [state for m in _EXPLICIT_SWITCH.finditer(src) for state in switch_positions(m[0])]
-    if labels and labels != switch_positions(value):
-        return False
-    if not _CYRILLIC.search(value) and (
-        (len(src.split()) > 7 and re.search("[a-z]{3,}", src))
+        return "invalid-translation"
+    if not preserves_technical_values(src, target):
+        return "technical-values"
+    prohibition = EN_PROHIBITION.search(src) or _EXTRA_NEGATION.search(src)
+    if not _CYRILLIC.search(target) and (
+        prohibition
+        or (len(src.split()) > 7 and re.search("[a-z]{3,}", src))
         or (not src.isupper() and _SHORT_INSTRUCTION.search(src))
     ):
+        return "invalid-translation"
+    if prohibition and not RU_NEGATION.search(target):
+        return "critical-wording"
+    labels = [state for m in _EXPLICIT_SWITCH.finditer(src) for state in switch_positions(m[0])]
+    if labels and labels != switch_positions(target):
+        return "critical-wording"
+    return None
+
+
+def valid(src, value):
+    return translation_issue(src, value) is None
+
+
+# A transient omission must not erase a mismatch actually seen on an earlier
+# attempt. Keep the highest-priority known failure only while the source must
+# fill in for missing translated text. Approved drafts clear it, even when a
+# later optional editing/shortening suggestion was rejected.
+_ISSUE_PRIORITY = {"invalid-translation": 0, "critical-wording": 1, "technical-values": 2}
+
+
+def _stronger_issue(first, second):
+    if _ISSUE_PRIORITY.get(second, -1) > _ISSUE_PRIORITY.get(first, -1):
+        return second
+    return first
+
+
+def _remember_issue(data, key, issue):
+    checks = data.get("translation_checks", {})
+    previous = checks.get(key)
+    chosen = _stronger_issue(previous, issue) if issue else None
+    if chosen == previous:
         return False
+    if chosen:
+        data.setdefault("translation_checks", {})[key] = chosen
+    else:
+        del checks[key]
+        if not checks:
+            del data["translation_checks"]
     return True
+
 
 def chunks(entries, limit):
     batch = []
@@ -190,12 +229,25 @@ def recover(client, jobs, tick):
     # Older checkpoints predate the numeric acceptance gate. Never publish an
     # unsafe cached draft or its shortened override, even if the API is down.
     for p, d in state.items():
-        dirty = False
+        raw_checks = d.get("translation_checks")
+        checks = (
+            {key: issue for key, issue in raw_checks.items()
+             if key in d["source"] and isinstance(issue, str) and issue in _ISSUE_PRIORITY}
+            if isinstance(raw_checks, dict) else {}
+        )
+        dirty = "translation_checks" in d and (not checks or raw_checks != checks)
+        if checks:
+            d["translation_checks"] = checks
+        else:
+            d.pop("translation_checks", None)
         for key, src in d["source"].items():
-            if key in d["ru"] and not valid(src, d["ru"][key]):
-                del d["ru"][key]
-                d.get("reviewed", {}).pop(key, None)
-                dirty = True
+            if key in d["ru"]:
+                issue = translation_issue(src, d["ru"][key])
+                if issue:
+                    del d["ru"][key]
+                    d.get("reviewed", {}).pop(key, None)
+                    dirty = True
+                dirty = _remember_issue(d, key, issue) or dirty
             revised = d.get("revised", {})
             if key in revised and (key not in d["ru"] or not valid(src, revised[key])):
                 del revised[key]
@@ -214,10 +266,19 @@ def recover(client, jobs, tick):
                 and len(batch[0][2]) > 350
                 and not valid(batch[0][2], reply.get("0"))
             ):
-                reply["0"] = runner.fragment(batch[0][2], attempt + 1)
-            return reply, usage
+                try:
+                    fragment, fragment_issue = runner.fragment(batch[0][2], attempt + 1)
+                except Halt:
+                    # Preserve diagnostic evidence from the original full draft.
+                    return reply, usage, None
+                if fragment is None:
+                    return reply, usage, fragment_issue
+                if combined_issue := translation_issue(batch[0][2], fragment):
+                    return reply, usage, combined_issue
+                reply["0"] = fragment
+            return reply, usage, None
         except Halt:
-            return {}, None
+            return {}, None, None
 
     done = total - len(pending())
     tick(done, total)
@@ -231,13 +292,18 @@ def recover(client, jobs, tick):
             }
             for task in as_completed(futures):
                 batch = futures[task]
-                reply, usage = task.result()
+                reply, usage, fragment_issue = task.result()
                 if usage:
                     state[batch[0][0]].setdefault("usage", []).append(usage)
                 touched = set()
                 for i, (p, k, src) in enumerate(batch):
                     value = reply.get(str(i))
-                    if valid(src, value):
+                    issue = translation_issue(src, value)
+                    # fragment_issue is only returned for a single-item batch.
+                    issue = _stronger_issue(issue, fragment_issue)
+                    if _remember_issue(state[p], k, issue):
+                        touched.add(p)
+                    if issue is None:
                         state[p]["ru"][k] = value.strip()
                         touched.add(p)
                         done += 1

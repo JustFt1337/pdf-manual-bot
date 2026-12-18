@@ -12,7 +12,7 @@ from manualbot.archive import write
 from manualbot.auto_budget import RequestLimitReached
 from manualbot.auto_bot import deliver_auto, prepare_upload
 from manualbot.progress import Progress
-from manualbot.recovery import delay, recover, shorten, valid
+from manualbot.recovery import delay, recover, shorten, translation_issue, valid
 
 
 class RecoveryTests(unittest.TestCase):
@@ -64,6 +64,55 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 8)
         self.assertFalse(self.read()["done"])
 
+    def test_diagnostics_distinguish_omissions_mismatches_and_wording(self):
+        for source, target, reason in (
+            ("Set 5 mA.", None, "invalid-translation"),
+            ("Set 5 mA.", " ", "invalid-translation"),
+            ("Set 5 mA.", {"text": "5 мА"}, "invalid-translation"),
+            ("Set 5 mA.", "Установите 5 А.", "technical-values"),
+            ("Use no higher than 12 V.", "Используйте выше 12 В.", "technical-values"),
+            ("Do not open.", "Откройте.", "critical-wording"),
+            ("Do not open.", "Do not open.", "invalid-translation"),
+            ('Press "ON".', 'Нажмите «OFF».', "critical-wording"),
+            ("Check the cable.", "Check the cable.", "invalid-translation"),
+            ("Set 5 mA.", "Установите 5 мА.", None),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertEqual(translation_issue(source, target), reason)
+                self.assertEqual(valid(source, target), reason is None)
+
+    def test_cache_issues_survive_missing_replies_and_discard_obsolete_metadata(self):
+        write(self.p, {
+            "source": {"0": "Set 5 mA.", "1": "Do not touch.", "2": "Press Start.", "3": "Test"},
+            "ru": {"0": "Установите 5 А.", "1": "Коснитесь.", "3": "Тест"},
+            "revised": {"3": "Тест 99"},
+            "translation_checks": {"9": "technical-values", "3": "technical-values", "2": "bogus"},
+            "scan": False, "done": False,
+        })
+        with patch("manualbot.archive_packets.ask", return_value=({}, {})):
+            self.assertEqual(recover(None, [self.p], lambda *_: None), "")
+        result = self.read()
+        self.assertEqual(result["ru"], {"3": "Тест"})
+        self.assertEqual(result["translation_checks"], {
+            "0": "technical-values", "1": "critical-wording", "2": "invalid-translation",
+        })
+        self.assertFalse(result["revised"])
+        self.assertFalse(result["done"])
+
+    def test_split_retry_keeps_observed_mismatch_when_whole_replies_are_missing(self):
+        src = "Set 5 mA. " + "Connect the device as described in this manual. " * 9
+        write(self.p, {"source": {"0": src}, "ru": {}, "scan": False, "done": False})
+
+        def gateway(_client, _prompt, payload, _model):
+            if json.loads(payload)["0"] == "Set 5 mA.":
+                return {"0": "Установите 5 А."}, {}
+            return {}, {}
+
+        with patch("manualbot.archive_packets.ask", side_effect=gateway):
+            self.assertEqual(recover(None, [self.p], lambda *_: None), "")
+        self.assertEqual(self.read()["translation_checks"], {"0": "technical-values"})
+        self.assertEqual(self.read()["ru"], {})
+
     def test_numeric_contract_allows_localized_decimals_and_unit_names(self):
         self.assertTrue(valid("Step 2: set to 1.5 V", "Шаг 2: установите 1,5 В"))
         self.assertFalse(valid("Use 5 V (5 V max)", "Подайте 5 В"))
@@ -104,13 +153,19 @@ class RecoveryTests(unittest.TestCase):
     def test_recovery_retries_units_and_commits_only_matching_value(self):
         write(self.p, {"source": {"0": "Set to 5 mA."}, "ru": {},
                        "scan": False, "done": False})
-        reason, calls = self.run_gateway([
-            ({"0": "Установите 5 А."}, {}),
-            ({"0": "Установите 5 мА."}, {}),
-        ])
-        self.assertFalse(reason)
-        self.assertEqual(len(calls), 2)
+        replies = iter([({"0": "Установите 5 А."}, {}), ({"0": "Установите 5 мА."}, {})])
+        observed = []
+
+        def gateway(*_):
+            observed.append(self.read().get("translation_checks"))
+            return next(replies)
+
+        with patch("manualbot.archive_packets.ask", side_effect=gateway) as ask:
+            self.assertEqual(recover(None, [self.p], lambda *_: None), "")
+        self.assertEqual(ask.call_count, 2)
+        self.assertEqual(observed, [None, {"0": "technical-values"}])
         self.assertEqual(self.read()["ru"], {"0": "Установите 5 мА."})
+        self.assertNotIn("translation_checks", self.read())
 
     def test_request_limit_stops_recovery_cleanly(self):
         reason, calls = self.run_gateway([
@@ -132,6 +187,7 @@ class RecoveryTests(unittest.TestCase):
             self.run_gateway([])
         editor.assert_called_once()
         self.assertEqual(self.read()["ru"]["0"], original)
+        self.assertNotIn("translation_checks", self.read())
 
     def test_optional_editor_cannot_replace_valid_numeric_order(self):
         src = ("Use 12 V for the first input and 5 V for the second input. "
@@ -145,6 +201,7 @@ class RecoveryTests(unittest.TestCase):
             self.run_gateway([])
         editor.assert_called_once()
         self.assertEqual(self.read()["ru"]["0"], original)
+        self.assertNotIn("translation_checks", self.read())
 
 
     def test_compaction_must_preserve_source_prohibitions(self):
@@ -206,3 +263,4 @@ class NumericDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(saved["done"])
             self.assertFalse(saved["revised"])
             self.assertNotIn(unsafe, saved["reviewed"])
+            self.assertEqual(saved["translation_checks"], {unsafe: "technical-values"})

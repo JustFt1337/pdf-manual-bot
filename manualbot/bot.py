@@ -539,7 +539,7 @@ async def run():
                     if isinstance(exc, TelegramDownloadError):
                         text = str(exc)
                     elif isinstance(exc, ValueError) and str(exc).startswith(
-                            ('Получившийся', 'Не удалось разместить')):
+                            ('Получившийся', 'Не удалось разместить', 'Повреждён текст документа')):
                         text = str(exc)
                     else:
                         text = 'Попробуйте ещё раз. Уже обработанные страницы не придётся переводить заново.'

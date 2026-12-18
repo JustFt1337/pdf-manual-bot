@@ -22,6 +22,27 @@ def clean(s):
     return re.sub(r"(?:\.\s*){5,}", " ... ", s)
 
 
+def needs_scan_ocr(page):
+    text = page.get_text().strip()
+    if len(text) >= 15:
+        return False
+    if not re.search(r"[a-zA-Z]{2}", text):
+        return True
+    # A short native heading can be the whole page. Only treat it as a
+    # possible scan cover/header when a substantial raster is also present.
+    covered = sum((pdf.Rect(im["bbox"]) & page.rect).get_area() for im in page.get_image_info())
+    return covered >= 0.6 * page.rect.get_area()
+
+
+def visible_scan_image(page, *, has_images=None):
+    if has_images is None:
+        has_images = bool(page.get_image_info())
+    if not has_images:
+        return False
+    preview = page.get_pixmap(matrix=pdf.Matrix(0.2, 0.2), annots=False)
+    return preview.color_topusage()[0] < 0.995
+
+
 def read_ocr(pg, path, tessdata):
     if not path.exists():
         tp = pg.get_textpage_ocr(
@@ -144,13 +165,19 @@ def prepare_auto(src, root, tessdata, tick=None):
             if (not isinstance(old, dict) or not isinstance(old.get("source"), dict)
                     or not isinstance(old.get("ru"), dict)):
                 old = {}
+            ocr = None
             if old and isinstance(old.get("items"), list):
                 version = old.get("layout_version")
-                if old.get("ocr") or version == 4 or (
+                if old.get("ocr"):
+                    ocr = needs_scan_ocr(page)
+                    if ocr:
+                        continue
+                elif version == 4 or (
                     version == 3 and not any(map(had_possible_lost_grouping, old["source"].values()))
                 ):
                     continue
-            ocr = len(page.get_text().strip()) < 15
+            if ocr is None:
+                ocr = needs_scan_ocr(page)
             lines = (
                 read_ocr(page, path.with_suffix(".words"), tessdata)
                 if ocr
