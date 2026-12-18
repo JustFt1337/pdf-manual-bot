@@ -3,7 +3,7 @@
 import base64
 import itertools
 import json
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 import numpy as np
 import pymupdf as pdf
@@ -109,7 +109,7 @@ def segment_translate(client, job):
 
 def segments(client, sources, root, workers):
     with ThreadPoolExecutor(workers) as pool:
-        tasks = []
+        pending = set()
         for src in sources:
             folder = directory(src, root)
             with pdf.open(src) as doc:
@@ -124,12 +124,18 @@ def segments(client, sources, root, workers):
                         img = page.get_pixmap(matrix=pdf.Matrix(scale, scale)).tobytes(
                             "png"
                         )
-                        tasks.append(
+                        pending.add(
                             pool.submit(
                                 segment_translate,
                                 client,
                                 (path, img, boxes, page.rect.width, page.rect.height),
                             )
                         )
-        for task in tasks:
+                        # A queued call owns its full PNG. Apply backpressure before
+                        # rendering another page instead of buffering the whole manual.
+                        if len(pending) >= workers:
+                            done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                            for task in done:
+                                task.result()
+        for task in pending:
             task.result()

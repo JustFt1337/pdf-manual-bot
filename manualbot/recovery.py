@@ -11,7 +11,7 @@ import httpx
 
 from . import archive_packets as gateway
 from .archive import PROMPT, write
-from .archive_review import numbers, review
+from .archive_review import review
 
 MODELS = ("gpt-6.1-terra", "glm-5.3-flash")
 COMPACT = (
@@ -109,10 +109,23 @@ class Recovery:
         return " ".join(out)
 
 
+# Compare digit groups in document order rather than as a bag: swapping two
+# settings or reversing a decimal changes the instruction. A decimal comma and
+# translated unit names do not change the groups. Treat an attached unary
+# sign as a sign, not an ordinary hyphen in a name (X-12) or range (5-12).
+_NUMERIC_GROUP = re.compile(r"(?:(?<![\w.])([+±−-]))?(\d+)")
+
+
+def numeric_sequence(text):
+    return [(("-" if sign == "−" else sign), digits)
+            for sign, digits in _NUMERIC_GROUP.findall(text)]
+
+
 def valid(src, value):
     return (
         isinstance(value, str)
         and bool(value.strip())
+        and numeric_sequence(src) == numeric_sequence(value)
         and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)
         and not (
             len(src.split()) > 7
@@ -156,6 +169,22 @@ def recover(client, jobs, tick):
         if d["done"]:
             d.pop("error", None)
         write(p, d)
+
+    # Older checkpoints predate the numeric acceptance gate. Never publish an
+    # unsafe cached draft or its shortened override, even if the API is down.
+    for p, d in state.items():
+        dirty = False
+        for key, src in d["source"].items():
+            if key in d["ru"] and not valid(src, d["ru"][key]):
+                del d["ru"][key]
+                d.get("reviewed", {}).pop(key, None)
+                dirty = True
+            revised = d.get("revised", {})
+            if key in revised and (key not in d["ru"] or not valid(src, revised[key])):
+                del revised[key]
+                dirty = True
+        if dirty:
+            save(p)
 
     def send(batch, attempt):
         try:
@@ -202,7 +231,7 @@ def recover(client, jobs, tick):
         return runner.reason
     try:
         runner.wait()
-        review(client, jobs)
+        review(client, jobs, accept_revision=valid)
     except (httpx.HTTPError, Halt, ValueError, KeyError, TypeError):
         pass
     return ""
@@ -228,7 +257,6 @@ def shorten(client, jobs, rows):
                 if (
                     valid(old, v)
                     and len(v) < len(old)
-                    and numbers(v) == numbers(old)
                     and re.search("[а-яА-Я]", v)
                 ):
                     d.setdefault("revised", {})[k] = v.strip()

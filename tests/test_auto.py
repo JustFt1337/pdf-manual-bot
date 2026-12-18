@@ -3,7 +3,7 @@ import unittest
 import pymupdf as pdf
 
 from manualbot.auto import groups, read_native
-from manualbot.auto_layout import cell_bounds, plan_page, shared_lines, validate
+from manualbot.auto_layout import cell_bounds, plan_page, scan_layout, shared_lines, validate
 from manualbot.auto_scan import detect, runs
 
 
@@ -60,3 +60,19 @@ class AutomaticLayoutTests(unittest.TestCase):
             areas = detect(p)
             self.assertEqual(len(areas), 1)
             self.assertLess(areas[0][3], 90)
+
+    def test_partial_scan_region_response_reports_uncovered_ocr_text(self):
+        with pdf.open() as doc:
+            page = doc.new_page(width=250, height=200)
+            first, second = [15, 20, 75, 35], [15, 75, 110, 90]
+            data = {
+                "source": {"0": "Volume", "1": "Disconnect power"},
+                "ru": {"0": "Громкость", "1": "Отключите питание"},
+                "items": [{"box": b, "words": [b]} for b in (first, second)],
+            }
+            records, miss, uncovered = scan_layout(
+                page, data, {"boxes": [[*first, 1], [*second, 1]], "values": {"0": "Громкость"}}
+            )
+            self.assertEqual(len(records), 1)
+            self.assertFalse(miss)
+            self.assertEqual(uncovered, [1])

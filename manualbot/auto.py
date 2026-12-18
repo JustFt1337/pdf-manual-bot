@@ -220,6 +220,12 @@ def main():
     sources = inputs(args.source, args.cache)
     if not sources or args.workers < 1:
         parser.error("Invalid input")
+    if not args.prepare_only:
+        from .auto_layout import batch_outputs
+        try:
+            batch_outputs(sources, args.output)
+        except ValueError as exc:
+            parser.error(str(exc))
     jobs = []
     for src in sources:
         jobs.extend(prepare_auto(src, args.cache, args.tessdata))

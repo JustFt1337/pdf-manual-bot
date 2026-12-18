@@ -9,7 +9,7 @@ from concurrent.futures import ProcessPoolExecutor
 import pymupdf as pdf
 from PIL import ImageDraw
 
-from .archive import directory, write
+from .archive import directory, staged_output, write
 from .archive_layout import FONTS, SYMBOLS, draw
 from .fixed_layout import background, erase, lines_for, place
 
@@ -212,6 +212,7 @@ def scan_layout(page, data, regions):
         rect = pdf.Rect(box[:4]) & page.rect
         if not rect.is_empty:
             raw.append((int(k), rect, box[4], value))
+    has_regions = bool(raw)
     if not raw:
         for k, value in data["ru"].items():
             b = pdf.Rect(data["items"][int(k)]["box"])
@@ -228,6 +229,7 @@ def scan_layout(page, data, regions):
                     raw.append((int(k), b, 1, value))
     records = []
     miss = []
+    rendered = []
     for k, box, count, value in raw:
         cell = count == "cell"
         step = box.height / (1 if cell else count)
@@ -283,7 +285,23 @@ def scan_layout(page, data, regions):
                 r.x1 += dx
             draw(page, r.x0, r.y0 + size * 0.81, line, size, item["bold"], color, True)
         records.append([k, round(size, 3), [list(r) for r, _ in lines]])
-    return records, miss
+        if has_regions:
+            rendered.append(box + (-2, -2, 2, 2))
+    uncovered = []
+    if has_regions:
+        # A nonempty region response replaces the OCR fallback, not just the
+        # OCR text within those regions. Report any known omitted translation.
+        for key, value in data["ru"].items():
+            if normalize(value) == normalize(data["source"][key]) or not re.search("[А-Яа-яЁё]", value):
+                continue
+            item = data["items"][int(key)]
+            for bounds in item["words"] or [item["box"]]:
+                r = pdf.Rect(bounds)
+                center = pdf.Point((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2)
+                if not any(center in region for region in rendered):
+                    uncovered.append(int(key))
+                    break
+    return records, miss, uncovered
 
 
 def split_labels(items, boxes, changes):
@@ -730,6 +748,16 @@ def validate(page, source, records):
 
 def compose_one(job, *, partial=False, tick=None):
     src, cache, out = job
+    if src.resolve() == out.resolve():
+        raise ValueError("Исходный PDF нельзя заменять результатом.")
+    with staged_output(out) as staged:
+        report = _compose_staged(src, cache, staged, partial, tick)
+    print(src.name, len(report), sum(len(x["blocks"]) for x in report),
+          sum(len(x["miss"]) for x in report), flush=True)
+    return report
+
+
+def _compose_staged(src, cache, tmp, partial, tick):
     folder = directory(src, cache)
     report = []
     with pdf.open(src) as doc, pdf.open(src) as scratch:
@@ -748,9 +776,10 @@ def compose_one(job, *, partial=False, tick=None):
                 d["ru"][str(k)] = d["source"][str(k)]
             segments = folder / f"{n:04}.regions"
             if d["ocr"] and segments.exists():
-                records, miss = scan_layout(
+                records, miss, uncovered = scan_layout(
                     page, d, json.loads(segments.read_text(encoding="utf8"))
                 )
+                missing = sorted(set(missing) | set(uncovered))
             else:
                 records, miss = plan_page(page, scratch[n - 1], d)
             report.append(
@@ -767,7 +796,6 @@ def compose_one(job, *, partial=False, tick=None):
         for i, annots in enumerate(annotations):
             if annots:
                 doc.xref_set_key(doc[i].xref, "Annots", annots)
-        tmp = out.with_suffix(".part.pdf")
         doc.save(tmp, garbage=3, deflate=True)
     with pdf.open(src) as orig, pdf.open(tmp) as final:
         for a, b, row in zip(orig, final, report, strict=True):
@@ -788,20 +816,21 @@ def compose_one(job, *, partial=False, tick=None):
                 )
             ]
     write(folder / "result.layout", report)
-    tmp.replace(out)
-    print(
-        src.name,
-        len(report),
-        sum(len(x["blocks"]) for x in report),
-        sum(len(x["miss"]) for x in report),
-        flush=True,
-    )
     return report
 
 
+def batch_outputs(sources, output):
+    paths = [output / (s.stem + "_RU.pdf") for s in sources]
+    targets = {p.resolve() for p in paths}
+    if len(targets) != len(paths) or targets.intersection(s.resolve() for s in sources):
+        raise ValueError("Имена результатов пересекаются с другими PDF. Выберите отдельную выходную папку.")
+    return paths
+
+
 def compose_auto(sources, root, output, workers):
+    paths = batch_outputs(sources, output)
     output.mkdir(exist_ok=True, parents=True)
-    jobs = [(s, root, output / (s.stem + "_RU.pdf")) for s in sources]
+    jobs = [(s, root, target) for s, target in zip(sources, paths, strict=True)]
     with ProcessPoolExecutor(min(workers, len(jobs))) as pool:
         results = list(pool.map(compose_one, jobs))
     write(

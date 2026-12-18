@@ -20,7 +20,7 @@ def suspect(src, ru):
             or (len(src.split())>7 and re.search(r'[a-z]{3,}',src) and not re.search('[А-Яа-я]',ru)))
 
 
-def review(client, paths):
+def review(client, paths, *, accept_revision=None):
     packets = []
     packet = []
     length = 0
@@ -59,7 +59,8 @@ def review(client, paths):
             if not i:
                 d.setdefault('usage',[]).append([model,usage])
             revised = reply.get(str(i))
-            if isinstance(revised,str) and revised.strip() and not suspect(src,revised):
+            if (isinstance(revised, str) and revised.strip() and not suspect(src, revised)
+                    and (accept_revision is None or accept_revision(src, revised))):
                 d.setdefault('reviewed',{})[key] = old
                 d['ru'][key] = revised
             write(path,d)

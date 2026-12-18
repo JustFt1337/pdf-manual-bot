@@ -26,7 +26,7 @@ from .full_edition import estimate_preflight, execute, prepare_source
 from .scoped_translation import source_signature
 from .telegram_ui import confirmation_keyboard, edition_confirmation, stage_metrics
 from .progress import Progress
-from .settings import ApiSettings, LOCAL_EDITION_OUTPUT_BYTES, MAX_SOURCE_BYTES, ROOT, TELEGRAM_CLOUD_DOWNLOAD_BYTES
+from .settings import ApiSettings, LOCAL_EDITION_OUTPUT_BYTES, MAX_SOURCE_BYTES, ROOT, TELEGRAM_CLOUD_DOWNLOAD_BYTES, bot_data_dir
 
 
 class HttpProxySession(AiohttpSession):
@@ -179,9 +179,7 @@ async def run():
         raise ValueError('Укажите FUNPAY_API_KEY.')
     sol_key = funpay_key or os.getenv('SOL_API_KEY', '').strip()
     opus_key = funpay_key or os.getenv('CLAUDE_OPUS_API_KEY', '').strip()
-    data_dir = Path(data_override or ROOT / 'local').expanduser().resolve()
-    if isolated_test and data_dir == (ROOT / 'local').resolve():
-        raise ValueError('Каталог данных тестового Telegram должен отличаться от рабочего.')
+    data_dir = bot_data_dir(ROOT)
     work = data_dir / 'jobs'
     work.mkdir(parents=True, exist_ok=True)
     dp = Dispatcher()
@@ -230,7 +228,10 @@ async def run():
     async def start(m: Message):
         if automatic:
             await m.answer('📖 <b>Перевод инструкций</b>\n\nОтправьте PDF на английском. Верну русский файл '
-                           f'с исходной вёрсткой. До {download_limit // 1_000_000} МБ.',parse_mode='HTML',reply_markup=menu())
+                           f'с исходной вёрсткой. До {download_limit // 1_000_000} МБ.\n\n'
+                           'Перевод начинается сразу: текст и часть изображений сканов передаются '
+                           'во внешний сервис AI FunPay. Запросы могут списывать средства с баланса.',
+                           parse_mode='HTML',reply_markup=menu())
             return
         await m.answer('Пришлите PDF как документ (до 20 МБ). Бот проверит его на месте и попросит '
                        'один раз подтвердить обработку всего файла выбранным сервисом. После перевода '
@@ -367,6 +368,8 @@ async def run():
                     await asyncio.to_thread(copy_local_download, file.file_path, destination, expected_bytes, download_limit)
                 else:
                     await asyncio.wait_for(bot.download_file(file.file_path, destination=destination, timeout=120), timeout=125)
+                    if destination.stat().st_size != expected_bytes:
+                        raise OSError('Incomplete Telegram download')
                 return
             except (TelegramNetworkError, TimeoutError, OSError) as exc:
                 destination.unlink(missing_ok=True)

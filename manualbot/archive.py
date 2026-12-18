@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -53,10 +54,21 @@ def extract(page):
     return items
 
 
+@contextmanager
+def staged_output(path):
+    """Replace only the selected destination after the staged write succeeds."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=path.suffix, delete=False) as handle:
+        tmp = Path(handle.name)
+    try:
+        yield tmp
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write(path, data):
-    tmp = path.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
-    tmp.replace(path)
+    with staged_output(path) as tmp:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding='utf8')
 
 
 def outlined_text(page):

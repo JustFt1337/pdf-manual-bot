@@ -14,6 +14,16 @@ LOCAL_EDITION_OUTPUT_BYTES = 100_000_000
 MAX_PAGES = 80
 
 
+def bot_data_dir(root: Path) -> Path:
+    """Resolve the same storage root before opening logs or starting the bot."""
+    default = (root / 'local').resolve()
+    override = os.getenv('MANUALBOT_DATA_DIR', '').strip()
+    selected = Path(override).expanduser().resolve() if override else default
+    if os.getenv('MANUALBOT_TEST_TELEGRAM', '').strip() == '1' and selected == default:
+        raise ValueError('Каталог данных тестового Telegram должен отличаться от рабочего.')
+    return selected
+
+
 def https_url(value: str) -> str:
     if not value or len(value) > 1000 or any(c.isspace() or not c.isprintable() or c == chr(92) for c in value):
         raise ValueError('Укажите корректную ссылку https://…')
