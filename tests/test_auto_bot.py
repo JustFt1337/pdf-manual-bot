@@ -16,6 +16,16 @@ from manualbot.auto_layout import contrast_risk, translations
 
 
 class AutoBotTests(unittest.IsolatedAsyncioTestCase):
+    def test_production_token(self):
+        with patch.dict(os.environ, {"BOT_TOKEN": " host "}, clear=True):
+            self.assertEqual(bot.production_bot_token(), "host")
+            os.environ["TELEGRAM_BOT_TOKEN"] = "  "
+            self.assertEqual(bot.production_bot_token(), "host")
+            os.environ["TELEGRAM_BOT_TOKEN"] = "explicit"
+            self.assertEqual(bot.production_bot_token(), "explicit")
+            del os.environ["BOT_TOKEN"]
+            self.assertEqual(bot.production_bot_token(), "explicit")
+
     def test_artwork_vs_background(self):
         image = Image.new("L", (90, 90), 180)
         line = pdf.Rect(15, 15, 75, 27)
@@ -92,7 +102,8 @@ class AutoBotTests(unittest.IsolatedAsyncioTestCase):
                 {
                     "MANUALBOT_AUTO": "1",
                     "FUNPAY_API_KEY": "fake",
-                    "TELEGRAM_BOT_TOKEN": "fake",
+                    "TELEGRAM_BOT_TOKEN": "",
+                    "BOT_TOKEN": "fake",
                     "TELEGRAM_ALLOWED_IDS": "101",
                     "MANUALBOT_DATA_DIR": tmp,
                     "TELEGRAM_PROXY_URL": "",

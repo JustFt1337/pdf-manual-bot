@@ -7,7 +7,7 @@
 
 | Имя | Значение |
 |---|---|
-| TELEGRAM_BOT_TOKEN | Токен бота от BotFather |
+| BOT_TOKEN | BotHost подставляет токен из настроек бота. Дублировать его не нужно. Если задан непустой TELEGRAM_BOT_TOKEN, он имеет приоритет. |
 | TELEGRAM_ALLOWED_IDS | Числовые ID владельца и пользователей через запятую |
 | FUNPAY_API_KEY | Ключ шлюза |
 | TELEGRAM_API_ID | Для больших файлов, числовой api_id приложения Telegram |

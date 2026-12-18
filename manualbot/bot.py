@@ -157,17 +157,21 @@ async def _compose_with_layout(compose_pdf, translator, progress, *, compact_pdf
     return report
 
 
+def production_bot_token():
+    return os.getenv('TELEGRAM_BOT_TOKEN', '').strip() or os.getenv('BOT_TOKEN', '').strip()
+
+
 async def run():
     load_dotenv(ROOT / '.env')
     isolated_test = os.getenv('MANUALBOT_TEST_TELEGRAM', '').strip() == '1'
-    production_token = os.getenv('TELEGRAM_BOT_TOKEN', '').strip()
+    production_token = production_bot_token()
     token = os.getenv('TELEGRAM_TEST_BOT_TOKEN', '').strip() if isolated_test else production_token
     data_override = os.getenv('MANUALBOT_DATA_DIR', '').strip()
     if isolated_test and (not token or token == production_token or not data_override):
         raise ValueError('Тестовому Telegram нужны отдельный TELEGRAM_TEST_BOT_TOKEN и MANUALBOT_DATA_DIR.')
     allowed = {int(t.strip()) for t in os.getenv('TELEGRAM_ALLOWED_IDS','').split(',') if t.strip()}
     if not token or not allowed:
-        raise ValueError('Заполните TELEGRAM_BOT_TOKEN и TELEGRAM_ALLOWED_IDS в .env.')
+        raise ValueError('Укажите токен (TELEGRAM_BOT_TOKEN или BOT_TOKEN) и TELEGRAM_ALLOWED_IDS.')
     automatic = not isolated_test and os.getenv('MANUALBOT_AUTO', '').strip() == '1'
     api = None if automatic else ApiSettings.load()
     funpay_key = os.getenv('FUNPAY_API_KEY', '').strip()
