@@ -248,7 +248,7 @@ def recover(client, jobs, tick):
         return runner.reason
     try:
         runner.wait()
-        review(client, jobs, accept_revision=valid)
+        review(client, jobs, accept_revision=valid, same_values=preserves_technical_values)
     except RequestLimitReached:
         return "request-limit"
     except (httpx.HTTPError, Halt, ValueError, KeyError, TypeError):

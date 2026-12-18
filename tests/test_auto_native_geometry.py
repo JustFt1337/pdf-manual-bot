@@ -95,7 +95,7 @@ class NativeGeometryTests(unittest.TestCase):
                 job.write_text(json.dumps(data), encoding="utf8")
             prepare_auto(source, root / "cache", root)
             migrated = json.loads(jobs[0].read_text(encoding="utf8"))
-            self.assertEqual(migrated["layout_version"], 3)
+            self.assertEqual(migrated["layout_version"], 4)
             self.assertIn("direction", migrated["items"][0])
             self.assertEqual(migrated["usage"], [["offline-fixture", 0]])
             self.assertTrue(migrated["done"])

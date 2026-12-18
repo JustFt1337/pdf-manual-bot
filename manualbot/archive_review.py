@@ -14,13 +14,14 @@ def numbers(text):
     return Counter(re.findall(r'\d+', text))
 
 
-def suspect(src, ru):
-    return (numbers(src) != numbers(ru)
+def suspect(src, ru, *, same_values=None):
+    values_match = same_values(src, ru) if same_values else numbers(src) == numbers(ru)
+    return (not values_match
             or (len(src)>100 and len(ru)<len(src)*.58)
             or (len(src.split())>7 and re.search(r'[a-z]{3,}',src) and not re.search('[А-Яа-я]',ru)))
 
 
-def review(client, paths, *, accept_revision=None):
+def review(client, paths, *, accept_revision=None, same_values=None):
     packets = []
     packet = []
     length = 0
@@ -30,7 +31,7 @@ def review(client, paths, *, accept_revision=None):
             continue
         for key, value in d['ru'].items():
             src = d['source'][key]
-            if key in d.get('reviewed', {}) or not suspect(src, value):
+            if key in d.get('reviewed', {}) or not suspect(src, value, same_values=same_values):
                 continue
             if packet and length + len(src) > 3600:
                 packets.append(packet)
@@ -59,7 +60,8 @@ def review(client, paths, *, accept_revision=None):
             if not i:
                 d.setdefault('usage',[]).append([model,usage])
             revised = reply.get(str(i))
-            if (isinstance(revised, str) and revised.strip() and not suspect(src, revised)
+            if (isinstance(revised, str) and revised.strip()
+                    and not suspect(src, revised, same_values=same_values)
                     and (accept_revision is None or accept_revision(src, revised))):
                 d.setdefault('reviewed',{})[key] = old
                 d['ru'][key] = revised

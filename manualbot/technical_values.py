@@ -7,14 +7,16 @@ Only recognized units/operators are checked; this is not a semantic review.
 
 import re
 
+from .technical_notation import normalize_numeric_notation
+
 # These are case-sensitive symbols. Case distinguishes SI prefixes, and lower-
 # case Cyrillic 'в' and English 'a' often begin a sentence, not a unit.
 _SYMBOL_ALIASES = {
     "V": ("V", "В"),
     "mV": ("mV", "мВ"),
     "kV": ("kV", "кВ"),
-    "VAC": ("VAC", "V AC", "В AC", "В перем. тока", "В переменного тока"),
-    "VDC": ("VDC", "V DC", "В DC", "В пост. тока", "В постоянного тока"),
+    "VAC": ("VAC", "Vac", "V AC", "В AC", "V~", "В~", "В перем. тока", "В переменного тока"),
+    "VDC": ("VDC", "Vdc", "V DC", "В DC", "V⎓", "В⎓", "В пост. тока", "В постоянного тока"),
     "A": ("A", "А"),
     "mA": ("mA", "мА"),
     "uA": ("µA", "μA", "uA", "мкА"),
@@ -107,6 +109,19 @@ _UNIT = re.compile(
     rf"{_HSPACE}*(?:(?P<symbol>{_alternatives(_SYMBOLS)})|"
     rf"(?P<word>(?i:{_alternatives(_WORDS)})))(?![^\W²³])"
 )
+_VOLTAGE_PREFIX = re.compile(rf"(?<!\w)(AC|DC){_HSPACE}*$", re.I)
+_VOLTAGE_SUFFIXES = {
+    "AC": ("AC", "перем. тока", "переменного тока"),
+    "DC": ("DC", "пост. тока", "постоянного тока"),
+}
+_VOLTAGE_MODES = {mode.lower(): k for k, names in _VOLTAGE_SUFFIXES.items() for mode in names}
+_VOLTAGE_SUFFIX = re.compile(rf"{_HSPACE}+({_alternatives(_VOLTAGE_MODES)})(?!\w)", re.I)
+_NUMBER_LABEL = re.compile(
+    rf"(?<!\w)(?:step|figure|fig\.?|section|channel|pin|"
+    rf"шаг[ае]?|рисунок|рис\.?|раздел[ае]?|канал[ае]?|контакт[ае]?)"
+    rf"{_HSPACE}*(?:[№#]{_HSPACE}*)?$", re.I
+)
+_WITH_PREPOSITION = re.compile(rf"{_HSPACE}+с{_HSPACE}+(?=[А-Яа-яЁё])")
 _UNIT_CHAIN = re.compile(rf"{_HSPACE}*([/·⋅])")
 _UNIT_POWER = re.compile(r"(\^[23]|[²³])(?!\w)")
 _SUPERSCRIPTS = {"²": "2", "³": "3"}
@@ -121,17 +136,37 @@ _COMPARISON = re.compile(rf"(<=|>=|!=|[<>≤≥≠≈≃~=]){_HSPACE}*$")
 _COMPARATORS = {"<=": "≤", ">=": "≥", "!=": "≠", "~": "≈", "≃": "≈"}
 _PHRASES_BY_COMPARATOR = {
     "≤": ("at most", "no more than", "not more than", "no greater than",
-          "maximum", "maximum of", "не более", "не больше", "не выше", "максимум"),
+          "maximum", "maximum of", "do not exceed", "must not exceed", "should not exceed",
+          "не более", "не больше", "не выше", "максимум",
+          "не превышайте", "не превышать", "не должно превышать", "not above"),
     "≥": ("at least", "no less than", "not less than", "no fewer than",
-          "minimum", "minimum of", "не менее", "не меньше", "не ниже", "минимум"),
-    "<": ("less than", "lower than", "менее", "меньше", "ниже"),
+          "minimum", "minimum of", "не менее", "не меньше", "не ниже", "минимум", "not below"),
+    "<": ("less than", "lower than", "fewer than", "менее", "меньше", "ниже"),
     ">": ("more than", "greater than", "higher than", "более", "больше", "выше"),
     "≈": ("approximately", "приблизительно", "примерно"),
 }
 _PHRASES = {p: op for op, aliases in _PHRASES_BY_COMPARATOR.items() for p in aliases}
+# Negated strict bounds become inclusive opposites. Include all strict English
+# aliases so the suffix matcher cannot read 'no higher than' as 'higher than'.
+_PHRASES.update({
+    f"{negator} {phrase}": opposite
+    for strict, opposite in (("<", "≥"), (">", "≤"))
+    for phrase in _PHRASES_BY_COMPARATOR[strict] if phrase.isascii()
+    for negator in ("no", "not")
+})
 _PHRASE_COMPARISON = re.compile(
     rf"(?<!\w)({_alternatives(_PHRASES)}){_HSPACE}*$", re.I
 )
+_POSTFIX_BY_COMPARATOR = {
+    "≤": ("or less", "or fewer", "или меньше", "или менее"),
+    "≥": ("or more", "или больше", "или более"),
+}
+_POSTFIX = {p: op for op, aliases in _POSTFIX_BY_COMPARATOR.items() for p in aliases}
+_POSTFIX_COMPARISON = re.compile(
+    rf"{_HSPACE}+({_alternatives(_POSTFIX)})(?!\w|{_HSPACE}+(?:than|чем)\b)", re.I
+)
+_UNIT_BOUND = re.compile(rf"{_HSPACE}+(max(?:imum)?|min(?:imum)?)(?!\w)\.?", re.I)
+_TIME_UNITS = {"s", "ms", "us", "min", "h"}
 _LINKS = {
     **dict.fromkeys(("-", "−", "–", "—", "…", "...", "to", "до"), "range"),
     **dict.fromkeys(("x", "х", "×"), "×"),
@@ -163,6 +198,11 @@ def _unit(text, end):
         spelling = " ".join((unit["symbol"] or unit["word"]).split())
         terms.append(_SYMBOLS[spelling] if unit["symbol"] else _WORDS[spelling.lower()])
         end = unit.end()
+        # A qualifier after a spelled-out unit is as meaningful as the one
+        # in VAC/VDC. Don't silently turn alternating or direct current into V.
+        if terms[-1] in {"V", "mV", "kV"} and (mode := _VOLTAGE_SUFFIX.match(text, end)):
+            terms[-1] += _VOLTAGE_MODES[" ".join(mode[1].lower().split())]
+            end = mode.end()
         if power := _UNIT_POWER.match(text, end):
             terms.append("^" + _SUPERSCRIPTS.get(power[1], power[1][-1]))
             end = power.end()
@@ -175,7 +215,7 @@ def _unit(text, end):
 
 def technical_values(text):
     """Return ordered numeric lexemes with their nearby operators and units."""
-    text = text.translate(_PRINTED_NUMBERS)
+    text = normalize_numeric_notation(text).translate(_PRINTED_NUMBERS)
     values = []
     end = 0
     for match in _NUMBER.finditer(text):
@@ -200,7 +240,28 @@ def technical_values(text):
                 comparison = _PHRASES[" ".join(phrase[1].lower().split())]
                 gap = gap[:phrase.start()]
             link = _LINKS.get(gap.strip().lower(), "") if values else ""
-        unit, end = _unit(text, match.end())
+        if _NUMBER_LABEL.search(gap) and _WITH_PREPOSITION.match(text, match.end()):
+            # In 'step 5 with the cable ...' the Russian '5 с отключённым
+            # кабелем' follows an identifier, not a duration.
+            unit, end = None, match.end()
+        else:
+            unit, end = _unit(text, match.end())
+        if unit and len(unit) == 1 and (mode := _VOLTAGE_PREFIX.search(gap)):
+            mode_name = mode[1].upper()
+            if unit[0] in {"V", "mV", "kV"}:
+                unit = (unit[0] + mode_name,)
+            elif unit[0] in {"VAC", "VDC", "mVAC", "mVDC", "kVAC", "kVDC"}:
+                if not unit[0].endswith(mode_name):
+                    unit = (mode_name + "/" + unit[0],)
+        postfix = ""
+        if bound := _POSTFIX_COMPARISON.match(text, end):
+            postfix = _POSTFIX[" ".join(bound[1].lower().split())]
+            end = bound.end()
+        elif unit and unit[0] not in _TIME_UNITS and (bound := _UNIT_BOUND.match(text, end)):
+            postfix = "≤" if bound[1].lower().startswith("max") else "≥"
+            end = bound.end()
+        if postfix:
+            comparison = comparison + "/" + postfix if comparison and comparison != postfix else postfix
         values.append([link, comparison, sign, _number(match), unit])
 
     for left, right in zip(values, values[1:]):

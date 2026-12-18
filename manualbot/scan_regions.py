@@ -7,6 +7,7 @@ from collections import defaultdict
 
 import pymupdf as pdf
 
+from .technical_notation import compact_digit_groups
 from .recovery import valid as valid_translation
 
 
@@ -38,7 +39,7 @@ def clean_value(value):
         return None
     if any(unicodedata.category(c) in {"Cf", "Cs", "Cc"} and c not in "\t\r\n" for c in value):
         return None
-    return " ".join(value.split()) or None
+    return " ".join(compact_digit_groups(value).split()) or None
 
 
 def _rect(values):

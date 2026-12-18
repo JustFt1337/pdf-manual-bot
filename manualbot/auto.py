@@ -14,10 +14,11 @@ from dotenv import dotenv_values
 from .archive import directory, inputs, translate, write
 from .archive_packets import packets, process
 from .archive_review import review
+from .technical_notation import compact_digit_groups, had_possible_lost_grouping
 
 
 def clean(s):
-    s = re.sub(r"[\x00-\x1f\s]+", " ", s).strip()
+    s = re.sub(r"[\x00-\x1f\s]+", " ", compact_digit_groups(s)).strip()
     return re.sub(r"(?:\.\s*){5,}", " ... ", s)
 
 
@@ -143,8 +144,12 @@ def prepare_auto(src, root, tessdata, tick=None):
             if (not isinstance(old, dict) or not isinstance(old.get("source"), dict)
                     or not isinstance(old.get("ru"), dict)):
                 old = {}
-            if old and isinstance(old.get("items"), list) and (old.get("layout_version") == 3 or old.get("ocr")):
-                continue
+            if old and isinstance(old.get("items"), list):
+                version = old.get("layout_version")
+                if old.get("ocr") or version == 4 or (
+                    version == 3 and not any(map(had_possible_lost_grouping, old["source"].values()))
+                ):
+                    continue
             ocr = len(page.get_text().strip()) < 15
             lines = (
                 read_ocr(page, path.with_suffix(".words"), tessdata)
@@ -181,7 +186,7 @@ def prepare_auto(src, root, tessdata, tick=None):
                     "source": source,
                     "items": items,
                     "ru": cached,
-                    "layout_version": 3,
+                    "layout_version": 4,
                     "done": cached.keys() == source.keys(),
                 },
             )
