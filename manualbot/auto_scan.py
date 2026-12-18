@@ -9,6 +9,7 @@ import numpy as np
 import pymupdf as pdf
 
 from .archive import ask, directory, write
+from .scan_regions import clean_value, read_scan_regions  # Public validation at render time.
 
 
 def runs(bits):
@@ -97,13 +98,22 @@ def segment_translate(client, job):
             },
         },
     ]
-    vals, usage = ask(client, PROMPT, payload, "gpt-6.1-terra")
-    values = {
-        k: v
-        for k, v in vals.items()
-        if k in coords and isinstance(v, str) and v.strip()
-    }
-    write(path, {"boxes": boxes, "values": values, "usage": usage})
+    # A structurally bad paid reply is not a request for another automatic
+    # purchase; let the independently cached OCR text drive this page instead.
+    try:
+        vals, usage = ask(client, PROMPT, payload, "gpt-6.1-terra")
+    except (ValueError, KeyError, IndexError, TypeError):
+        vals, usage = None, {}
+    rejected = not isinstance(vals, dict)
+    values = {}
+    if isinstance(vals, dict):
+        for key, original in vals.items():
+            value = clean_value(original)
+            if key not in coords or value is None:
+                rejected = True
+                continue
+            values[key] = value
+    write(path, {"boxes": boxes, "values": values, "usage": usage, "rejected": rejected})
     print(path.stem, len(boxes), len(values), flush=True)
 
 

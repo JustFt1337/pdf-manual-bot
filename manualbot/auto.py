@@ -79,6 +79,7 @@ def read_native(pg):
                     "bold": bool(main["flags"] & 16),
                     "color": main["color"],
                     "horizontal": line["dir"][0] > 0.99,
+                    "direction": list(line["dir"]),
                     "words": [],
                 },
             )
@@ -133,8 +134,16 @@ def prepare_auto(src, root, tessdata, tick=None):
             if tick:
                 tick(i - 1, len(doc))
             jobs.append(path)
-            old = json.loads(path.read_text(encoding="utf8")) if path.exists() else {}
-            if old and (old.get("layout_version") == 2 or old.get("ocr")):
+            try:
+                old = json.loads(path.read_text(encoding="utf8"))
+            except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+                # Restore only this page from the source. Do not mask I/O
+                # permission or disk failures, and don't touch valid siblings.
+                old = {}
+            if (not isinstance(old, dict) or not isinstance(old.get("source"), dict)
+                    or not isinstance(old.get("ru"), dict)):
+                old = {}
+            if old and isinstance(old.get("items"), list) and (old.get("layout_version") == 3 or old.get("ocr")):
                 continue
             ocr = len(page.get_text().strip()) < 15
             lines = (
@@ -159,17 +168,20 @@ def prepare_auto(src, root, tessdata, tick=None):
                 if k in old.get("source", {})
             }
             cached = {k: lookup[v] for k, v in source.items() if v in lookup}
+            carry = {}
             if old and old.get("source") == source:
                 cached = old.get("ru", {})
+                carry = {field: old[field] for field in ("revised", "reviewed", "usage") if field in old}
             write(
                 path,
                 {
+                    **carry,
                     "scan": False,
                     "ocr": ocr,
                     "source": source,
                     "items": items,
                     "ru": cached,
-                    "layout_version": 2,
+                    "layout_version": 3,
                     "done": cached.keys() == source.keys(),
                 },
             )

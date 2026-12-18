@@ -125,6 +125,27 @@ class AutomaticLayoutTests(unittest.TestCase):
             self.assertEqual(uncovered, [0])
             self.assertNotIn("Регулятор", page.get_text())
 
+    def test_anchored_scan_overlay_preserves_graphic_inside_vision_band(self):
+        with pdf.open() as doc:
+            page = doc.new_page(width=250, height=200)
+            word = [14, 23, 71, 37]
+            page.insert_text((16, 33), "Volume", fontsize=12)
+            art = pdf.Rect(145, 22, 174, 38)
+            page.draw_rect(art, fill=(0, 0, 0))
+            before = bytes(page.get_pixmap(clip=art).samples)
+            data = {
+                "source": {"0": "Volume"}, "ru": {"0": "Громкость"},
+                "items": [{"box": word, "words": [word]}],
+            }
+            records, miss, uncovered = scan_layout(page, data, {
+                "boxes": [[10, 20, 190, 41, 1]], "anchors": {"0": [word]},
+                "values": {"0": "Громкость"},
+            })
+            self.assertEqual(len(records), 1)
+            self.assertFalse(miss or uncovered)
+            self.assertEqual(before, bytes(page.get_pixmap(clip=art).samples))
+            self.assertIn("Громкость", page.get_text())
+
     def test_scanned_upload_delivers_omitted_line_using_real_ocr(self):
         with TemporaryDirectory() as work, pdf.open() as native, pdf.open() as raster:
             root = Path(work)

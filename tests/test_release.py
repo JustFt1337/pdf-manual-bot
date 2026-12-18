@@ -69,7 +69,8 @@ class ReleaseTests(unittest.IsolatedAsyncioTestCase):
         client = Transfers("fake")
         client.client = AsyncMock()
 
-        async def download(file_id, file_name, progress):
+        async def download(media, file_name, progress):
+            self.assertEqual((media.file_id, media.file_size), ("test", 25000000))
             with open(file_name, "wb") as stream:  # noqa: ASYNC230 - sparse local test fixture
                 stream.truncate(25000000)
             await progress(25000000, 25000000)

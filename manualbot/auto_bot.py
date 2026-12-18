@@ -3,12 +3,14 @@ import json
 import os
 import re
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 import pymupdf as pdf
 from aiogram.types import FSInputFile
 
 from .auto import prepare_auto
+from .auto_budget import RequestBudget, RequestLimitReached
 from .auto_layout import compose_one
 from .auto_scan import segments
 from .recovery import delay, recover, shorten
@@ -49,62 +51,92 @@ async def watch(source, progress):
             last = event
 
 
-def prepare_upload(source, cache, tessdata):
+class UploadRejected(ValueError):
+    """Retrying the identical source cannot repair this input."""
+
+
+class TranslationAttempt(NamedTuple):
+    reason: str
+    requests: int
+
+
+LIMIT_NOTE = "Достигнут заданный лимит запросов на одну попытку."
+
+
+def _translation_client(key, maximum):
+    budget = RequestBudget(maximum) if maximum is not None else None
+    opts = {"event_hooks": {"request": [budget.before_request]}} if budget is not None else {}
+    return httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=85, **opts), budget
+
+
+def prepare_upload(source, cache, tessdata, max_pages=None):
     try:
         with pdf.open(source) as doc:
             if not doc.is_pdf or doc.needs_pass or not len(doc):
-                raise ValueError("Нужен непустой PDF без пароля.")
+                raise UploadRejected("Нужен непустой PDF без пароля.")
+            if max_pages is not None and len(doc) > max_pages:
+                raise UploadRejected(
+                    f"В PDF {len(doc)} стр., допустимо до {max_pages}. Пришлите файл по частям."
+                )
             for page in doc:
                 if page.rotation:
-                    raise ValueError("Повернутые страницы пока не поддерживаются.")
+                    raise UploadRejected("Повернутые страницы пока не поддерживаются.")
                 if max(page.rect) > 4000 or page.rect.get_area() > 6000000:
-                    raise ValueError(
+                    raise UploadRejected(
                         "Страница слишком велика для безопасной отрисовки."
                     )
                 if (
                     len(page.get_text().strip()) < 15
                     and not (tessdata / "eng.traineddata").is_file()
                 ):
-                    raise ValueError("Для сканов на сервере нужен eng.traineddata.")
+                    raise UploadRejected("Для сканов на сервере нужен eng.traineddata.")
     except pdf.FileDataError:
-        raise ValueError("Не удалось открыть PDF.") from None
+        raise UploadRejected("Не удалось открыть PDF.") from None
     jobs = prepare_auto(
         source, cache, tessdata, meter(source, 11, 8, "Читаю инструкцию", "Страницы")
     )
     if not any(json.loads(p.read_text(encoding="utf8"))["source"] for p in jobs):
-        raise ValueError("В документе не найден английский текст для перевода.")
+        raise UploadRejected("В документе не найден английский текст для перевода.")
     return jobs
 
 
-def translate_upload(source, cache, jobs, key):
+def translate_upload(source, cache, jobs, key, max_requests=None):
     import time
 
-    with httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=85) as client:
+    client, budget = _translation_client(key, max_requests)
+
+    def result(reason):
+        return TranslationAttempt(reason, budget.attempts if budget else 0)
+
+    with client:
         reason = recover(
             client, jobs, meter(source, 20, 47, "Перевожу текст", "Фрагменты")
         )
         if reason:
-            return reason
+            return result(reason)
         meter(source, 68, 1, "Проверяю перевод", "Страницы")(len(jobs), len(jobs))
         for attempt in range(3):
             try:
                 segments(client, [source], cache, 2)
-                break
+                return result("")
+            except RequestLimitReached:
+                return result("request-limit")
             except httpx.HTTPStatusError as exc:
                 code = exc.response.status_code
                 if code in (401, 402, 403):
-                    return "balance" if code == 402 else "auth"
+                    return result("balance" if code == 402 else "auth")
                 pause = delay(exc.response, attempt)
                 if pause > 180:
-                    return "unavailable"
+                    return result("unavailable")
             except (ValueError, TypeError, KeyError, IndexError, httpx.HTTPError):
                 pause = 3 * 2**attempt
             if attempt < 2:
                 time.sleep(pause)
-    return ""
+    return result("unavailable")
 
 
-def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason=""):
+def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason="", max_requests=None):
+    limited = reason == "request-limit"
     rows = compose_one(
         (source, cache, output),
         partial=True,
@@ -114,14 +146,16 @@ def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason=""
         meter(source, 90, 1, "Уточняю длинные подписи", "Страницы")(
             len(rows), len(rows)
         )
-        with httpx.Client(
-            headers={"Authorization": "Bearer " + key}, timeout=85
-        ) as client:
+        client, budget = _translation_client(key, max_requests)
+        with client:
             if shorten(client, jobs, rows):
                 rows = compose_one((source, cache, output), partial=True)
+        limited = budget is not None and budget.exhausted
     if output.stat().st_size > limit:
         raise ValueError("Получившийся PDF превышает лимит отправки Telegram.")
     if not any(r["blocks"] and "no-cyrillic" not in r["issues"] for r in rows):
+        if limited:
+            raise RequestLimitReached
         raise ValueError("Не удалось разместить русский текст.")
     warnings = []
     verify = meter(source, 92, 2, "Проверяю PDF", "Страницы")
@@ -145,7 +179,7 @@ def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason=""
                 )
             ):
                 warnings.append(str(row["page"]))
-    detail = f"Страниц — {len(rows)}."
+    detail = f"Страниц — {len(rows)}." + (f" {LIMIT_NOTE}" if limited else "")
     skipped = [str(row["page"]) for row in rows if row["missing"] or row["miss"]]
     if skipped:
         return (
@@ -164,7 +198,8 @@ def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason=""
 
 
 async def deliver_auto(
-    m, progress, run_pdf, source, output, cache, key, limit=MAX_OUTPUT, transfer=None
+    m, progress, run_pdf, source, output, cache, key, limit=MAX_OUTPUT, transfer=None,
+    *, max_pages=None, max_requests=None
 ):
     watcher = asyncio.create_task(watch(source, progress))
     try:
@@ -174,9 +209,10 @@ async def deliver_auto(
             source,
             cache,
             Path(os.getenv("MANUALBOT_OCR_DIR") or ROOT / "local" / "ocr"),
+            max_pages,
         )
         progress.set(20, "Перевожу текст", f"Страниц — {len(jobs)}")
-        reason = await run_pdf(translate_upload, source, cache, jobs, key)
+        reason, attempts = await run_pdf(translate_upload, source, cache, jobs, key, max_requests)
         if reason in ("balance", "auth"):
             progress.set(
                 69,
@@ -188,9 +224,14 @@ async def deliver_auto(
             )
             return True
         progress.set(70, "Собираю PDF")
+        remaining = max_requests - attempts if max_requests is not None else None
         detail = await run_pdf(
-            assemble_upload, source, cache, output, limit, key, jobs, reason
+            assemble_upload, source, cache, output, limit, key, jobs, reason, remaining
         )
+    except RequestLimitReached:
+        progress.set(progress.percent, "Перевод приостановлен",
+                     f"{LIMIT_NOTE} Можно продолжить с сохранённого места.", outcome="error")
+        return True
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)

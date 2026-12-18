@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from aiohttp import ClientSession, TCPConnector
+from aiohttp import ClientError, ClientSession, TCPConnector
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
@@ -27,6 +27,10 @@ from .scoped_translation import source_signature
 from .telegram_ui import confirmation_keyboard, edition_confirmation, stage_metrics
 from .progress import Progress
 from .settings import ApiSettings, LOCAL_EDITION_OUTPUT_BYTES, MAX_SOURCE_BYTES, ROOT, TELEGRAM_CLOUD_DOWNLOAD_BYTES, bot_data_dir
+
+
+class TelegramDownloadError(ValueError):
+    """The source could not be downloaded after bounded retries."""
 
 
 class HttpProxySession(AiohttpSession):
@@ -173,6 +177,9 @@ async def run():
     if not token or not allowed:
         raise ValueError('Укажите токен (TELEGRAM_BOT_TOKEN или BOT_TOKEN) и TELEGRAM_ALLOWED_IDS.')
     automatic = not isolated_test and os.getenv('MANUALBOT_AUTO', '').strip() == '1'
+    from .auto_budget import optional_limit
+    max_pages = optional_limit('MANUALBOT_AUTO_MAX_PAGES') if automatic else None
+    max_requests = optional_limit('MANUALBOT_AUTO_MAX_REQUESTS') if automatic else None
     api = None if automatic else ApiSettings.load()
     funpay_key = os.getenv('FUNPAY_API_KEY', '').strip()
     if automatic and not funpay_key:
@@ -227,8 +234,9 @@ async def run():
     @dp.message(Command('start', 'help'))
     async def start(m: Message):
         if automatic:
+            page_limit = f', до {max_pages} стр.' if max_pages is not None else ''
             await m.answer('📖 <b>Перевод инструкций</b>\n\nОтправьте PDF на английском. Верну русский файл '
-                           f'с исходной вёрсткой. До {download_limit // 1_000_000} МБ.\n\n'
+                           f'с исходной вёрсткой. До {download_limit // 1_000_000} МБ{page_limit}.\n\n'
                            'Перевод начинается сразу: текст и часть изображений сканов передаются '
                            'во внешний сервис AI FunPay. Запросы могут списывать средства с баланса.',
                            parse_mode='HTML',reply_markup=menu())
@@ -269,9 +277,10 @@ async def run():
             if not saved or saved[0] != action[6:] or uid in pending:
                 await callback.answer('Отправьте файл ещё раз или дождитесь текущего перевода.')
                 return
-            failed_jobs.pop(uid)
-            await callback.answer('Повторяю')
-            await receive(saved[1])
+            # A full queue or a failed callback acknowledgement must not discard
+            # this retry. Admission consumes it synchronously only if accepted.
+            admitted = await receive(saved[1])
+            await callback.answer('Повторяю' if admitted else 'Не удалось поставить в очередь')
             return
         await callback.answer()
         info = ('Прикрепите PDF как документ. Перевод начнётся автоматически. '
@@ -288,7 +297,7 @@ async def run():
         if not (d.mime_type == 'application/pdf' or (d.file_name or '').lower().endswith('.pdf')):
             await m.answer('Нужен PDF-файл.')
             return
-        if not d.file_size or d.file_size > download_limit:
+        if not isinstance(d.file_size, int) or not 0 < d.file_size <= download_limit:
             if automatic:
                 await m.answer(f'Пришлите PDF до {download_limit // 1_000_000} МБ.', reply_markup=menu())
                 return
@@ -312,10 +321,12 @@ async def run():
             progress.set(0,'Получаю файл')
         else:
             progress.set(0, 'Скачиваю PDF из Telegram', 'Пока ничего не отправляю в API.')
+        failed_jobs.pop(uid, None)
         pending[uid] = progress
         task = asyncio.create_task(run_job(m, progress))
         jobs.add(task)
         task.add_done_callback(jobs.discard)
+        return True
 
     async def send_status(m, progress):
         try:
@@ -361,24 +372,31 @@ async def run():
                     await asyncio.wait_for(transfer.download(file_id,destination,expected_bytes,progress),timeout=1800)
                     return
                 file = await asyncio.wait_for(bot.get_file(file_id), timeout=45)
-                if not file.file_path:
-                    raise ValueError('Telegram не вернул путь скачивания.')
+                if not file.file_path or getattr(file, 'file_size', expected_bytes) not in (None, expected_bytes):
+                    raise OSError('Incomplete or inconsistent Telegram file receipt')
                 phase = 'download'
                 if local_api:
-                    await asyncio.to_thread(copy_local_download, file.file_path, destination, expected_bytes, download_limit)
+                    copy = asyncio.create_task(asyncio.to_thread(
+                        copy_local_download, file.file_path, destination, expected_bytes, download_limit))
+                    try:
+                        await asyncio.shield(copy)
+                    except asyncio.CancelledError:
+                        # Keep the job directory alive until the copying thread closes it.
+                        await asyncio.gather(copy, return_exceptions=True)
+                        raise
                 else:
                     await asyncio.wait_for(bot.download_file(file.file_path, destination=destination, timeout=120), timeout=125)
                     if destination.stat().st_size != expected_bytes:
                         raise OSError('Incomplete Telegram download')
                 return
-            except (TelegramNetworkError, TimeoutError, OSError) as exc:
+            except (TelegramNetworkError, ClientError, TimeoutError, OSError) as exc:
                 destination.unlink(missing_ok=True)
                 logging.getLogger('manualbot').warning('job=%s telegram %s attempt=%s error=%s',
                     progress.job_id, phase, attempt + 1, type(exc).__name__)
             except TelegramAPIError:
                 if attempt==2:break
                 destination.unlink(missing_ok=True)
-        raise ValueError('Telegram не завершил скачивание PDF. Можно отправить файл ещё раз.')
+        raise TelegramDownloadError('Telegram не завершил скачивание PDF. Можно отправить файл ещё раз.')
 
     async def confirm(m, choices, body):
         uid = m.from_user.id
@@ -424,7 +442,8 @@ async def run():
                 async with translation_slot:
                     retryable = await deliver_auto(m, progress, run_pdf, source, output,
                                        data_dir / 'auto-telegram' / str(m.from_user.id), funpay_key,
-                                       2_000_000_000 if local_api or large else MAX_OUTPUT, transfer if large else None)
+                                       2_000_000_000 if local_api or large else MAX_OUTPUT, transfer if large else None,
+                                       max_pages=max_pages, max_requests=max_requests)
                     if retryable:
                         failed_jobs[m.from_user.id] = (progress.job_id, m)
                     else:
@@ -509,14 +528,24 @@ async def run():
         except Exception as exc:
             text = (str(exc)[:500] if isinstance(exc, ValueError) else
                     'Сбой обработки или отправки. Проверенный PDF не выдан.')
+            outcome = 'error'
             if automatic:
-                failed_jobs[uid] = (progress.job_id,m)
-                text = 'Попробуйте ещё раз. Готовые страницы сохранены.'
-                if isinstance(exc, ValueError) and str(exc).startswith(('Нужен ', 'Повернутые ', 'Страница слишком', 'Не удалось открыть', 'В документе', 'Получившийся', 'Не удалось разместить')):
-                    text = str(exc)
+                from .auto_bot import UploadRejected
+                if isinstance(exc, UploadRejected) or (
+                        isinstance(exc, ValueError) and str(exc).startswith('Изменились ссылки')):
+                    outcome, text = 'invalid', str(exc)
+                else:
+                    failed_jobs[uid] = (progress.job_id, m)
+                    if isinstance(exc, TelegramDownloadError):
+                        text = str(exc)
+                    elif isinstance(exc, ValueError) and str(exc).startswith(
+                            ('Получившийся', 'Не удалось разместить')):
+                        text = str(exc)
+                    else:
+                        text = 'Попробуйте ещё раз. Уже обработанные страницы не придётся переводить заново.'
             failed = progress.stage
             title = 'Обработка приостановлена' if isinstance(exc, SourceFirstPaused) else 'Не удалось завершить'
-            progress.set(progress.percent, title, text if automatic else f'{failed}: {text}', outcome='error')
+            progress.set(progress.percent, title, text if automatic else f'{failed}: {text}', outcome=outcome)
             logging.getLogger('manualbot').warning('job=%s failed stage=%s error=%s',
                                                    progress.job_id, failed, type(exc).__name__)
         finally:
@@ -551,6 +580,8 @@ async def run():
                 task.cancel()
             await asyncio.gather(*active, return_exceptions=True)
             pool.shutdown(wait=True,cancel_futures=True)
-            await bot.session.close()
-            if transfer:
-                await transfer.close()
+            try:
+                await bot.session.close()
+            finally:
+                if transfer:
+                    await transfer.close()

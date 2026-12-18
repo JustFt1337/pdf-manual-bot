@@ -272,6 +272,41 @@ def restore_scan_text(page, image, item, value, obstacles):
     return None
 
 
+def anchored_scan_masks(page, image, anchors, lines):
+    # Do not erase the band rectangle: it can span diagrams or table rules.
+    words = [pdf.Rect(coords) for coords in anchors]
+    if not words or any(word.is_empty for word in words):
+        return None
+    masks = [word + (-0.5, -0.5, 0.5, 0.5) for word in words]
+    checked = [mask + (-0.8, -0.8, 0.8, 0.8) for mask in masks]
+    checked.extend(line + (-0.65, -0.65, 0.65, 0.65) for line, _ in lines)
+    area = pdf.Rect()
+    for r in checked:
+        if not page.rect.contains(r):
+            return None
+        area |= r
+
+    def pixels(r):
+        return (math.floor(2*r.x0), math.floor(2*r.y0), math.ceil(2*r.x1), math.ceil(2*r.y1))
+
+    left, top, _, _ = pixels(area)
+    sample = image.crop(pixels(area))
+    x, y, _, _ = pixels(checked[0])
+    bg = sample.getpixel((x - left, y - top))
+    if min(bg) < 225:
+        return None
+    pen = ImageDraw.Draw(sample)
+    for r in masks:
+        x, y, x1, y1 = pixels(r)
+        pen.rectangle((x-left, y-top, x1-left-1, y1-top-1), fill=bg)
+    for r in checked:
+        x, y, x1, y1 = pixels(r)
+        extrema = sample.crop((x-left, y-top, x1-left, y1-top)).getextrema()
+        if any(lo < base-18 or hi > base+18 for (lo, hi), base in zip(extrema, bg, strict=True)):
+            return None
+    return masks, tuple(c / 255 for c in bg)
+
+
 def scan_layout(page, data, regions):
     boxes = regions["boxes"]
     image = background(page, 2)
@@ -301,6 +336,7 @@ def scan_layout(page, data, regions):
     rendered = []
     obstacles = [box for _, box, _, _ in raw]
     for k, box, count, value in raw:
+        anchors = regions.get("anchors", {}).get(str(k))
         cell = count == "cell"
         step = box.height / (1 if cell else count)
         center = (
@@ -336,6 +372,8 @@ def scan_layout(page, data, regions):
         lines = []
         for j in range(38):
             size = base * 0.96**j
+            if anchors is not None and size < 6.5:
+                break
             t = contents(value, text, rect.width, FONTS[item["bold"]], size)
             lines = lines_for(t, item, rect, size)
             if lines:
@@ -343,16 +381,27 @@ def scan_layout(page, data, regions):
         if not lines:
             miss.append((k, value))
             continue
-        bg = reverse_color(image, pdf.Rect(*(x * 2 for x in box)))
-        if min(bg) > 230:
-            bg = (255, 255, 255)
-        page.draw_rect(box, color=None, fill=tuple(c / 255 for c in bg))
-        color = (0.12, 0.10, 0.10) if sum(bg) > 385 else (1, 1, 1)
-        for r, line in lines:
-            if center:
+        if center:
+            for r, _ in lines:
                 dx = (page.rect.width - r.width) / 2 - r.x0
                 r.x0 += dx
                 r.x1 += dx
+        if anchors is not None:
+            safe = anchored_scan_masks(page, image, anchors, lines)
+            if not safe:
+                miss.append((k, value))
+                continue
+            masks, fill = safe
+            for rect in masks:
+                page.draw_rect(rect, color=None, fill=fill)
+            color = (0.12, 0.10, 0.10)
+        else:
+            bg = reverse_color(image, pdf.Rect(*(x * 2 for x in box)))
+            if min(bg) > 230:
+                bg = (255, 255, 255)
+            page.draw_rect(box, color=None, fill=tuple(c / 255 for c in bg))
+            color = (0.12, 0.10, 0.10) if sum(bg) > 385 else (1, 1, 1)
+        for r, line in lines:
             draw(page, r.x0, r.y0 + size * 0.81, line, size, item["bold"], color, True)
         records.append([k, round(size, 3), [list(r) for r, _ in lines]])
         if has_regions:
@@ -493,6 +542,63 @@ def split_highlight(page, box, value, item):
             if first and last:
                 return size, first + last
     return None
+
+
+def plan_vertical(page, scratch, items, boxes, changes, reserve):
+    """Place isolated right-angle labels, never arbitrary diagonals or artwork."""
+    candidates = []
+    for i, value in changes.items():
+        item = items[i]
+        dx, dy = item.get("direction", (1, 0))
+        if abs(dx) > 0.01 or abs(dy) < 0.99 or item["size"] < 6.5:
+            continue
+        box = boxes[i]
+        if box.is_empty or not page.rect.contains(pdf.Rect(item["box"])):
+            continue
+        guard = box + (-0.75, -0.75, 0.75, 0.75)
+        if not page.rect.contains(guard) or any(
+            guard.intersects(other) for j, other in enumerate(reserve) if i != j
+        ):
+            continue
+        font = FONTS[item["bold"]]
+        text = normalize(value)
+        advance = font.text_length(text, fontsize=1)
+        height = font.ascender - font.descender
+        if advance <= 0 or height <= 0:
+            continue
+        size = min(item["size"], (box.height - 1) / advance, (box.width - 1) / height)
+        if size < 6.5:
+            continue
+        turn = 90 if dy < 0 else 270
+        length = advance * size
+        middle = (box.x0 + box.x1) / 2
+        offset = (font.ascender + font.descender) * size / 2
+        x = middle + offset if turn == 90 else middle - offset
+        top = (box.y0 + box.y1 - length) / 2
+        y = top + length if turn == 90 else top
+        half = height * size / 2
+        glyphs = pdf.Rect(middle - half, top, middle + half, top + length)
+        candidates.append((i, text, size, turn, x, y, glyphs, guard))
+    if not candidates:
+        return []
+
+    for i, *_ in candidates:
+        scratch.add_redact_annot(boxes[i], fill=False, cross_out=False)
+    scratch.apply_redactions(images=0, graphics=0)
+    winners = []
+    for i, text, size, turn, x, y, glyphs, guard in candidates:
+        pix = scratch.get_pixmap(matrix=pdf.Matrix(2, 2), colorspace=pdf.csRGB, clip=guard, annots=False)
+        if pix.width and pix.height and min(pix.samples) >= 239:
+            winners.append((i, text, size, turn, x, y, glyphs))
+    for i, *_ in winners:
+        page.add_redact_annot(boxes[i], fill=False, cross_out=False)
+    if winners:
+        page.apply_redactions(images=0, graphics=0)
+    records = []
+    for i, text, size, turn, x, y, glyphs in winners:
+        draw(page, x, y, text, size, items[i]["bold"], (0.12, 0.10, 0.10), True, rotate=turn)
+        records.append([i, round(size, 3), [list(glyphs)]])
+    return records
 
 
 def plan_page(page, scratch, data):
@@ -801,11 +907,24 @@ def plan_page(page, scratch, data):
                 True,
             )
         records.append([i, round(size, 3), [list(r) for r, _ in lines]])
-    return records, [(i, changes[i]) for i in changes if i not in plans]
+    if not data["ocr"]:
+        records.extend(plan_vertical(page, scratch, items, boxes, changes, reserve))
+    placed = {i for i, _, _ in records}
+    return records, [(i, changes[i]) for i in changes if i not in placed]
 
 
 def destinations(pg):
-    return Counter((link.get("page"), link.get("uri")) for link in pg.get_links())
+    def geometry(value):
+        if isinstance(value, (pdf.Point, pdf.Rect)):
+            return tuple(round(v, 2) for v in value)
+        return value
+
+    return Counter(
+        tuple(geometry(link.get(key)) for key in (
+            "kind", "from", "page", "to", "zoom", "uri", "file", "nameddest", "name",
+        ))
+        for link in pg.get_links()
+    )
 
 
 def validate(page, source, records):
@@ -846,8 +965,11 @@ def compose_one(job, *, partial=False, tick=None):
 
 
 def _compose_staged(src, cache, tmp, partial, tick):
+    from .recovery import valid
+
     folder = directory(src, cache)
     report = []
+    scans_to_review = set()
     with pdf.open(src) as doc, pdf.open(src) as scratch:
         annotations = []
         for pg in doc:
@@ -859,14 +981,29 @@ def _compose_staged(src, cache, tmp, partial, tick):
             d = json.loads((folder / f"{n:04}.json").read_text(encoding="utf8"))
             if not partial and not d.get("done"):
                 raise ValueError(f"Incomplete page {n}")
-            missing = [int(k) for k in d["source"] if not d["ru"].get(k)]
+            d["ru"] = {
+                k: value for k, value in d["ru"].items()
+                if k in d["source"] and valid(d["source"][k], value)
+            }
+            d["revised"] = {
+                k: value for k, value in d.get("revised", {}).items()
+                if k in d["ru"] and valid(d["source"][k], value)
+            }
+            missing = [int(k) for k in d["source"] if k not in d["ru"]]
+            if missing and not partial:
+                raise ValueError(f'На странице {n} есть непроверенные фрагменты перевода.')
             for k in missing:
                 d["ru"][str(k)] = d["source"][str(k)]
             segments = folder / f"{n:04}.regions"
+            regions = None
             if d["ocr"] and segments.exists():
-                records, miss, uncovered = scan_layout(
-                    page, d, json.loads(segments.read_text(encoding="utf8"))
-                )
+                from .auto_scan import read_scan_regions
+
+                regions = read_scan_regions(segments, page, d)
+                if regions["rejected"]:
+                    scans_to_review.add(n)
+            if regions and regions["values"]:
+                records, miss, uncovered = scan_layout(page, d, regions)
                 missing = sorted(set(missing) | set(uncovered))
             else:
                 records, miss = plan_page(page, scratch[n - 1], d)
@@ -888,6 +1025,10 @@ def _compose_staged(src, cache, tmp, partial, tick):
     with pdf.open(src) as orig, pdf.open(tmp) as final:
         for a, b, row in zip(orig, final, report, strict=True):
             row["issues"] = validate(b, a, row["blocks"])
+            if "links" in row["issues"]:
+                raise ValueError(f'Изменились ссылки на странице {row["page"]}; PDF не сохранён.')
+            if row["page"] in scans_to_review:
+                row["issues"].append("scan-region-review")
             images = [
                 pdf.Rect(g["bbox"])
                 for g in a.get_image_info()

@@ -53,7 +53,7 @@ def fit(item, text, box):
     return None
 
 
-def draw(page, x, y, text, size, bold=False, color=INK, native=False):
+def draw(page, x, y, text, size, bold=False, color=INK, native=False, *, rotate=0):
     font = FONTS[bold]
     name = ('Native' if native else 'Panel') + ('Bold' if bold else 'Regular')
     if not hasattr(page, '_archive_fonts'):
@@ -61,7 +61,7 @@ def draw(page, x, y, text, size, bold=False, color=INK, native=False):
     if name not in page._archive_fonts:
         page.insert_font(fontname=name, fontbuffer=font.buffer)
         page._archive_fonts.add(name)
-    page.insert_text((x,y), text, fontsize=size, fontname=name, color=color)
+    page.insert_text((x,y), text, fontsize=size, fontname=name, color=color, rotate=rotate)
 
 
 def pixels(page, raster):

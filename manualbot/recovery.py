@@ -12,6 +12,9 @@ import httpx
 from . import archive_packets as gateway
 from .archive import PROMPT, write
 from .archive_review import review
+from .auto_budget import RequestLimitReached
+from .language import EN_PROHIBITION, RU_NEGATION, switch_positions
+from .technical_values import preserves_technical_values
 
 MODELS = ("gpt-6.1-terra", "glm-5.3-flash")
 COMPACT = (
@@ -78,6 +81,11 @@ class Recovery:
             with self.lock:
                 self.transient = 0
             return reply, [model, usage]
+        except RequestLimitReached:
+            with self.lock:
+                if not self.reason:
+                    self.reason = "request-limit"
+            raise Halt(self.reason) from None
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if code in (401, 402, 403):
@@ -109,31 +117,40 @@ class Recovery:
         return " ".join(out)
 
 
-# Compare digit groups in document order rather than as a bag: swapping two
-# settings or reversing a decimal changes the instruction. A decimal comma and
-# translated unit names do not change the groups. Treat an attached unary
-# sign as a sign, not an ordinary hyphen in a name (X-12) or range (5-12).
-_NUMERIC_GROUP = re.compile(r"(?:(?<![\w.])([+±−-]))?(\d+)")
-
-
-def numeric_sequence(text):
-    return [(("-" if sign == "−" else sign), digits)
-            for sign, digits in _NUMERIC_GROUP.findall(text)]
+# Catch obviously untranslated short instructions, but leave isolated/uppercase
+# panel markings and proper names to the existing label/layout handling.
+_SHORT_INSTRUCTION = re.compile(
+    r"^\s*(?:please\s+)?(?:connect|disconnect|press|hold|unplug|insert|remove|"
+    r"select|turn|set|use|switch|keep|check|read|clean|open|close|avoid)\s+"
+    r"(?:[A-Za-z][\w-]*|[0-9])", re.I
+)
+_EXTRA_NEGATION = re.compile(r"\b(?:(?:mustn|shouldn|mayn)['’]t|may\s+not)\b", re.I)
+_CYRILLIC = re.compile(r"[А-Яа-яЁё]")
+_EXPLICIT_SWITCH = re.compile(
+    r"""(?:"(?:ON|OFF)"|[“«‘'](?:ON|OFF)[”»’']|\b(?:ON\s*/\s*OFF|OFF\s*/\s*ON)\b"""
+    r"|(?i:\b(?:position|marked|label(?:led|ed)?|set\b[^.!?\n]{0,40}\bto))\s+(?:ON|OFF)\b)"
+)
 
 
 def valid(src, value):
-    return (
-        isinstance(value, str)
-        and bool(value.strip())
-        and numeric_sequence(src) == numeric_sequence(value)
-        and not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)
-        and not (
-            len(src.split()) > 7
-            and re.search("[a-z]{3,}", src)
-            and not re.search("[А-Яа-яЁё]", value)
-        )
-    )
-
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)
+        or not preserves_technical_values(src, value)
+    ):
+        return False
+    if (EN_PROHIBITION.search(src) or _EXTRA_NEGATION.search(src)) and not RU_NEGATION.search(value):
+        return False
+    labels = [state for m in _EXPLICIT_SWITCH.finditer(src) for state in switch_positions(m[0])]
+    if labels and labels != switch_positions(value):
+        return False
+    if not _CYRILLIC.search(value) and (
+        (len(src.split()) > 7 and re.search("[a-z]{3,}", src))
+        or (not src.isupper() and _SHORT_INSTRUCTION.search(src))
+    ):
+        return False
+    return True
 
 def chunks(entries, limit):
     batch = []
@@ -232,6 +249,8 @@ def recover(client, jobs, tick):
     try:
         runner.wait()
         review(client, jobs, accept_revision=valid)
+    except RequestLimitReached:
+        return "request-limit"
     except (httpx.HTTPError, Halt, ValueError, KeyError, TypeError):
         pass
     return ""
@@ -256,6 +275,7 @@ def shorten(client, jobs, rows):
                 v = reply.get(k)
                 if (
                     valid(old, v)
+                    and valid(d.get("source", {}).get(k, old), v)
                     and len(v) < len(old)
                     and re.search("[а-яА-Я]", v)
                 ):

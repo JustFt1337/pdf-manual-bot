@@ -9,6 +9,7 @@ import httpx
 import pymupdf as pdf
 
 from manualbot.archive import write
+from manualbot.auto_budget import RequestLimitReached
 from manualbot.auto_bot import deliver_auto, prepare_upload
 from manualbot.progress import Progress
 from manualbot.recovery import delay, recover, shorten, valid
@@ -74,6 +75,64 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(valid("Set -12 dB", "Установите 12 дБ"))
         self.assertTrue(valid("X-12: 5-12 V", "X-12: 5–12 В"))
 
+    def test_prohibitions_and_short_instructions_must_be_translated(self):
+        for source, target in (
+            ("Do not turn on.", "Включите."),
+            ("Never remove the cover.", "Снимите крышку."),
+            ("The device must not be used.", "Используйте устройство."),
+            ("You mustn’t unplug the device.", "Отключите устройство."),
+            ("Do not use.", "Do not use."),
+            ("Connect the cable.", "Connect the cable."),
+            ("Turn off.", "Disconnect."),
+        ):
+            with self.subTest(source=source, target=target):
+                self.assertFalse(valid(source, target))
+        self.assertTrue(valid("Do not turn on.", "Не включайте."))
+        self.assertTrue(valid("Never open the cover.", "Запрещено открывать крышку."))
+        self.assertTrue(valid("Connect the cable.", "Подключите кабель."))
+        self.assertTrue(valid("LINE IN 2", "LINE IN 2"))
+        self.assertTrue(valid("Factory Reset", "Factory Reset"))
+
+    def test_protects_explicit_switch_labels_without_requiring_power_on_heading(self):
+        self.assertTrue(valid("Power on", "Включение питания"))
+        self.assertTrue(valid("POWER ON", "Включение питания"))
+        self.assertTrue(valid('Press "ON" and check the LED.', 'Нажмите «ON» и проверьте индикатор.'))
+        self.assertFalse(valid('Press "ON" and check the LED.', 'Нажмите «OFF» и проверьте индикатор.'))
+        self.assertFalse(valid("Set the selector to OFF.", "Переведите селектор в ON."))
+        self.assertFalse(valid("Use the ON/OFF selector.", "Используйте переключатель OFF/ON."))
+
+    def test_recovery_retries_units_and_commits_only_matching_value(self):
+        write(self.p, {"source": {"0": "Set to 5 mA."}, "ru": {},
+                       "scan": False, "done": False})
+        reason, calls = self.run_gateway([
+            ({"0": "Установите 5 А."}, {}),
+            ({"0": "Установите 5 мА."}, {}),
+        ])
+        self.assertFalse(reason)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.read()["ru"], {"0": "Установите 5 мА."})
+
+    def test_request_limit_stops_recovery_cleanly(self):
+        reason, calls = self.run_gateway([
+            RequestLimitReached(),
+        ])
+        self.assertEqual(reason, "request-limit")
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(self.read()["done"])
+
+    def test_optional_editor_cannot_change_measurement_units(self):
+        src = ("Use 5 mA for the first input. "
+               "When the unit is not in use, disconnect both power supplies safely before transport.")
+        original = "Первый вход: 5 мА."
+        write(self.p, {"source": {"0": src}, "ru": {"0": original},
+                       "scan": False, "done": True})
+        revision = ("Для первого входа используйте 5 А. Если устройство не используется, "
+                    "безопасно отключите оба источника питания.")
+        with patch("manualbot.archive_review.ask", return_value=({"0": revision}, {})) as editor:
+            self.run_gateway([])
+        editor.assert_called_once()
+        self.assertEqual(self.read()["ru"]["0"], original)
+
     def test_optional_editor_cannot_replace_valid_numeric_order(self):
         src = ("Use 12 V for the first input and 5 V for the second input. "
                "When the unit is not in use, disconnect both power supplies.")
@@ -87,6 +146,13 @@ class RecoveryTests(unittest.TestCase):
         editor.assert_called_once()
         self.assertEqual(self.read()["ru"]["0"], original)
 
+
+    def test_compaction_must_preserve_source_prohibitions(self):
+        write(self.p, {"source": {"0": "Do not exceed 5 mA."},
+                       "ru": {"0": "Ни при каких обстоятельствах не превышайте 5 мА."}})
+        with patch("manualbot.archive_packets.ask", return_value=({"0": "Превышайте 5 мА."}, {})):
+            self.assertFalse(shorten(None, [self.p], [{"ocr": False, "miss": [(0, "")]}]))
+        self.assertNotIn("revised", self.read())
 
     def test_compact(self):
         write(self.p, {"ru": {"0": "Проверка 4"}})
@@ -103,15 +169,15 @@ class NumericDeliveryTests(unittest.IsolatedAsyncioTestCase):
             src, out, cache = root / "input.pdf", root / "edition.pdf", root / "cache"
             with pdf.open() as doc:
                 page = doc.new_page()
-                page.insert_text((50, 80), "Use a 12 V adapter.")
+                page.insert_text((50, 80), "Use a 5 mA current limit.")
                 page.insert_text((50, 200), "Connect the instrument.")
                 doc.save(src)
             job, = prepare_upload(src, cache, root)
             data = json.loads(job.read_text(encoding="utf8"))
-            unsafe = next(k for k, v in data["source"].items() if "12 V" in v)
+            unsafe = next(k for k, v in data["source"].items() if "5 mA" in v)
             safe = next(k for k, v in data["source"].items() if "Connect" in v)
-            data.update(ru={unsafe: "Используйте 120 В.", safe: "Подключите инструмент."},
-                        revised={unsafe: "Подайте 120 В.", safe: "Подключите 99 приборов."},
+            data.update(ru={unsafe: "Используйте 5 А.", safe: "Подключите инструмент."},
+                        revised={unsafe: "Подайте 5 А.", safe: "Подключите 99 приборов."},
                         reviewed={unsafe: "Старый вариант"}, done=True)
             write(job, data)
 
@@ -122,7 +188,7 @@ class NumericDeliveryTests(unittest.IsolatedAsyncioTestCase):
                                 answer_document=AsyncMock())
             progress = Progress("manual.pdf", "numeric")
             with (patch("manualbot.auto_bot.httpx.Client"),
-                  patch("manualbot.archive_packets.ask", return_value=({"0": "Подайте 120 В."}, {})),
+                  patch("manualbot.archive_packets.ask", return_value=({"0": "Подайте 5 А."}, {})),
                   patch("manualbot.recovery.review", side_effect=httpx.ConnectError("offline"))):
                 retry = await deliver_auto(m, progress, local, src, out, cache, "fake")
             self.assertTrue(retry)
@@ -131,9 +197,9 @@ class NumericDeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("стр. 1", m.answer_document.await_args.kwargs["caption"])
             with pdf.open(out) as rendered:
                 text = rendered[0].get_text()
-                self.assertIn("12 V", text)
+                self.assertIn("5 mA", text)
                 self.assertIn("Подключите инструмент.", text)
-                self.assertNotIn("120", text)
+                self.assertNotIn("5 А", text)
                 self.assertNotIn("99", text)
             saved = json.loads(job.read_text(encoding="utf8"))
             self.assertEqual(saved["ru"], {safe: "Подключите инструмент."})
