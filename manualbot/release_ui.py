@@ -19,6 +19,10 @@ def menu():
 
 
 def keyboard(status):
+    if status.outcome == "partial":
+        return buttons(
+            ("Продолжить перевод", "retry:" + status.job_id), ("Помощь", "help")
+        )
     if status.outcome == "error":
         return buttons(("↻ Повторить", "retry:" + status.job_id), ("Помощь", "help"))
     if status.final:

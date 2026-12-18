@@ -8,9 +8,10 @@ import httpx
 import pymupdf as pdf
 from aiogram.types import FSInputFile
 
-from .auto import prepare_auto, request
+from .auto import prepare_auto
 from .auto_layout import compose_one
 from .auto_scan import segments
+from .recovery import delay, recover, shorten
 from .settings import MAX_OUTPUT, ROOT
 
 
@@ -76,42 +77,48 @@ def prepare_upload(source, cache, tessdata):
 
 
 def translate_upload(source, cache, jobs, key):
-    try:
-        with httpx.Client(
-            headers={"Authorization": "Bearer " + key}, timeout=85
-        ) as client:
+    import time
+
+    with httpx.Client(headers={"Authorization": "Bearer " + key}, timeout=85) as client:
+        reason = recover(
+            client, jobs, meter(source, 20, 47, "Перевожу текст", "Фрагменты")
+        )
+        if reason:
+            return reason
+        meter(source, 68, 1, "Проверяю перевод", "Страницы")(len(jobs), len(jobs))
+        for attempt in range(3):
             try:
-                request(
-                    client,
-                    jobs,
-                    4,
-                    meter(source, 20, 47, "Перевожу текст", "Фрагменты"),
-                )
-                meter(source, 68, 1, "Проверяю перевод", "Страницы")(
-                    len(jobs), len(jobs)
-                )
-                segments(client, [source], cache, 4)
+                segments(client, [source], cache, 2)
+                break
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                if code in (401, 402, 403):
+                    return "balance" if code == 402 else "auth"
+                pause = delay(exc.response, attempt)
+                if pause > 180:
+                    return "unavailable"
             except (ValueError, TypeError, KeyError, IndexError, httpx.HTTPError):
-                if not any(
-                    json.loads(p.read_text(encoding="utf8")).get("ru") for p in jobs
-                ):
-                    raise
-    except httpx.HTTPStatusError as exc:
-        raise ValueError(
-            f"Шлюз перевода вернул HTTP {exc.response.status_code}."
-        ) from None
-    except httpx.HTTPError:
-        raise ValueError(
-            "Нет связи со шлюзом перевода. Повторите отправку позже."
-        ) from None
+                pause = 3 * 2**attempt
+            if attempt < 2:
+                time.sleep(pause)
+    return ""
 
 
-def assemble_upload(source, cache, output, limit):
+def assemble_upload(source, cache, output, limit, key=None, jobs=None, reason=""):
     rows = compose_one(
         (source, cache, output),
         partial=True,
-        tick=meter(source, 70, 21, "Собираю PDF", "Страницы"),
+        tick=meter(source, 70, 19, "Собираю PDF", "Страницы"),
     )
+    if key and not reason and any(r["miss"] and not r["ocr"] for r in rows):
+        meter(source, 90, 1, "Уточняю длинные подписи", "Страницы")(
+            len(rows), len(rows)
+        )
+        with httpx.Client(
+            headers={"Authorization": "Bearer " + key}, timeout=85
+        ) as client:
+            if shorten(client, jobs, rows):
+                rows = compose_one((source, cache, output), partial=True)
     if output.stat().st_size > limit:
         raise ValueError("Получившийся PDF превышает лимит отправки Telegram.")
     if not any(r["blocks"] and "no-cyrillic" not in r["issues"] for r in rows):
@@ -169,9 +176,21 @@ async def deliver_auto(
             Path(os.getenv("MANUALBOT_OCR_DIR") or ROOT / "local" / "ocr"),
         )
         progress.set(20, "Перевожу текст", f"Страниц — {len(jobs)}")
-        await run_pdf(translate_upload, source, cache, jobs, key)
+        reason = await run_pdf(translate_upload, source, cache, jobs, key)
+        if reason in ("balance", "auth"):
+            progress.set(
+                69,
+                "Перевод приостановлен",
+                "Пополните баланс и нажмите «Повторить»."
+                if reason == "balance"
+                else "Проверьте доступ к сервису перевода.",
+                outcome="error",
+            )
+            return True
         progress.set(70, "Собираю PDF")
-        detail = await run_pdf(assemble_upload, source, cache, output, limit)
+        detail = await run_pdf(
+            assemble_upload, source, cache, output, limit, key, jobs, reason
+        )
     finally:
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
@@ -191,6 +210,15 @@ async def deliver_auto(
             caption=caption,
             request_timeout=600,
         )
+    if "осталась в оригинале" in detail:
+        progress.set(
+            99,
+            "Отправил доступный перевод",
+            "Можно продолжить с сохранённого места.",
+            outcome="partial",
+        )
+        return True
     progress.set(
         100, "PDF отправлен", "Можно прислать следующую инструкцию.", outcome="success"
     )
+    return False

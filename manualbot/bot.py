@@ -270,7 +270,7 @@ async def run():
             return
         await callback.answer()
         info = ('Прикрепите PDF как документ. Перевод начнётся автоматически. '
-                'Если часть страницы не удастся перевести, отмечу её в подписи. '
+                'При сбоях повторю перевод пропущенных фрагментов автоматически. '
                 'Текст и изображения страниц обрабатываются внешним сервисом.'
                 if action == 'help' else 'Нажмите на скрепку и выберите «Файл» → PDF.')
         await callback.message.answer(info + f' До {download_limit // 1_000_000} МБ.', reply_markup=menu())
@@ -415,9 +415,13 @@ async def run():
                 confirmation_status.set_result(None)
                 progress.set(10, 'В очереди')
                 async with translation_slot:
-                    await deliver_auto(m, progress, run_pdf, source, output,
+                    retryable = await deliver_auto(m, progress, run_pdf, source, output,
                                        data_dir / 'auto-telegram' / str(m.from_user.id), funpay_key,
                                        2_000_000_000 if local_api or large else MAX_OUTPUT, transfer if large else None)
+                    if retryable:
+                        failed_jobs[m.from_user.id] = (progress.job_id, m)
+                    else:
+                        failed_jobs.pop(m.from_user.id, None)
                 return
             signature = await run_pdf(source_signature, source)
             progress.set(4, 'Локальная проверка всех страниц и шрифтов')
