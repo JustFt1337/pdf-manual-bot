@@ -7,6 +7,8 @@ Only recognized units/operators are checked; this is not a semantic review.
 
 import re
 
+from .calendar_values import named_dates
+from .clock_notation import date_layouts, expand_clock_hours
 from .technical_notation import normalize_numeric_notation
 
 # These are case-sensitive symbols. Case distinguishes SI prefixes, and lower-
@@ -30,6 +32,21 @@ _SYMBOL_ALIASES = {
     "kHz": ("kHz", "кГц"),
     "MHz": ("MHz", "МГц"),
     "GHz": ("GHz", "ГГц"),
+    # B (byte) and b (bit) are distinct, as are decimal and binary prefixes.
+    # Don't guess ambiguous spellings such as Cyrillic "Мб".
+    "kB": ("kB", "кБ", "КБ"),
+    "KB": ("KB",),
+    "MB": ("MB", "МБ"),
+    "GB": ("GB", "ГБ"),
+    "TB": ("TB", "ТБ"),
+    "KiB": ("KiB", "КиБ"),
+    "MiB": ("MiB", "МиБ"),
+    "GiB": ("GiB", "ГиБ"),
+    "TiB": ("TiB", "ТиБ"),
+    "kb": ("kb", "kbit", "кбит"),
+    "Mb": ("Mb", "Mbit", "Мбит"),
+    "Gb": ("Gb", "Gbit", "Гбит"),
+    "Tb": ("Tb", "Tbit", "Тбит"),
     "dB": ("dB", "дБ"),
     "dBA": ("dBA", "dB(A)", "дБА", "дБ(А)", "дБ(A)"),
     "dBu": ("dBu", "дБу"),
@@ -78,6 +95,14 @@ _WORD_ALIASES = {
     "Hz": "hertz герц герца герцев",
     "kHz": "kilohertz килогерц килогерца килогерцев",
     "MHz": "megahertz мегагерц мегагерца мегагерцев",
+    "kB": "kilobyte kilobytes килобайт килобайта килобайтов",
+    "MB": "megabyte megabytes мегабайт мегабайта мегабайтов",
+    "GB": "gigabyte gigabytes гигабайт гигабайта гигабайтов",
+    "TB": "terabyte terabytes терабайт терабайта терабайтов",
+    "kb": "kilobit kilobits килобит килобита килобитов",
+    "Mb": "megabit megabits мегабит мегабита мегабитов",
+    "Gb": "gigabit gigabits гигабит гигабита гигабитов",
+    "Tb": "terabit terabits терабит терабита терабитов",
     "dB": "decibel decibels децибел децибела децибелов",
     "ohm": "ohm ohms ом ома омов",
     "kohm": "kilohm kilohms килоом килоома килоомов",
@@ -121,6 +146,8 @@ _NUMBER_LABEL = re.compile(
     rf"шаг[ае]?|рисунок|рис\.?|раздел[ае]?|канал[ае]?|контакт[ае]?)"
     rf"{_HSPACE}*(?:[№#]{_HSPACE}*)?$", re.I
 )
+# Unspaced, explicit identifiers where a following Russian "с" means "with".
+_NUMBERED_ID = re.compile(r"(?<!\w)(?:FAT(?:12|16|32)|MAIN[1-4])(?!\w)")
 _WITH_PREPOSITION = re.compile(rf"{_HSPACE}+с{_HSPACE}+(?=[А-Яа-яЁё])")
 _UNIT_CHAIN = re.compile(rf"{_HSPACE}*([/·⋅])")
 _UNIT_POWER = re.compile(r"(\^[23]|[²³])(?!\w)")
@@ -136,8 +163,8 @@ _COMPARISON = re.compile(rf"(<=|>=|!=|[<>≤≥≠≈≃~=]){_HSPACE}*$")
 _COMPARATORS = {"<=": "≤", ">=": "≥", "!=": "≠", "~": "≈", "≃": "≈"}
 _PHRASES_BY_COMPARATOR = {
     "≤": ("at most", "no more than", "not more than", "no greater than",
-          "maximum", "maximum of", "do not exceed", "must not exceed", "should not exceed",
-          "не более", "не больше", "не выше", "максимум",
+          "maximum", "maximum of", "up to", "do not exceed", "must not exceed", "should not exceed",
+          "не более", "не больше", "не выше", "максимум", "максимумом в", "до",
           "не превышайте", "не превышать", "не должно превышать", "not above"),
     "≥": ("at least", "no less than", "not less than", "no fewer than",
           "minimum", "minimum of", "не менее", "не меньше", "не ниже", "минимум", "not below"),
@@ -166,7 +193,25 @@ _POSTFIX_COMPARISON = re.compile(
     rf"{_HSPACE}+({_alternatives(_POSTFIX)})(?!\w|{_HSPACE}+(?:than|чем)\b)", re.I
 )
 _UNIT_BOUND = re.compile(rf"{_HSPACE}+(max(?:imum)?|min(?:imum)?)(?!\w)\.?", re.I)
-_TIME_UNITS = {"s", "ms", "us", "min", "h"}
+_NO_UNIT_BOUNDS = {"s", "ms", "us", "min", "h", "decade"}
+_DECADE_NUMBER = re.compile(r"[12][0-9]{2}0")
+_DECADE_CONTEXT = re.compile(
+    rf"(?<!\w)(?:(?:early|late|mid)[-–—]?|"
+    rf"(?:in|of|from|since|during|throughout){_HSPACE}+the){_HSPACE}*$", re.I
+)
+_DECADE_EN = re.compile(r"['’]?s(?!\w)")
+_DECADE_RU = re.compile(r"[-‑–—](?:х|е|ые)(?!\w)", re.I)
+_DECADE_EQUIPMENT_CONTEXT = re.compile(
+    rf"(?<!\w)(?:a|an|the){_HSPACE}+(?:famous|classic|vintage|legendary|original){_HSPACE}*$", re.I
+)
+_DECADE_EQUIPMENT = re.compile(
+    rf"{_HSPACE}+(?:[a-z]+-made{_HSPACE}+)?(?:amplifier|compressor|console|pedal|synthesizer)s?\b", re.I
+)
+_AMP_SECTION = re.compile(rf"{_HSPACE}*[0-9]+(?:\.[0-9]+)+{_HSPACE}+Amp{_HSPACE}+Simulations{_HSPACE}*")
+_RANGE_START = re.compile(rf"(?<!\w)(between|между|from|от){_HSPACE}*$", re.I)
+_RANGE_END = {
+    "between": {"and"}, "между": {"и"}, "from": {"to", "up to"}, "от": {"до"},
+}
 _LINKS = {
     **dict.fromkeys(("-", "−", "–", "—", "…", "...", "to", "до"), "range"),
     **dict.fromkeys(("x", "х", "×"), "×"),
@@ -213,14 +258,40 @@ def _unit(text, end):
     return tuple(terms), end
 
 
+def _calendar_decade(text, match, gap):
+    # A bare '1980s' is ambiguous: leave it as seconds without a calendar cue.
+    # A decade remains a distinct ordered value, not an ignored unit or number.
+    before = text[match.start() - 1] if match.start() else ""
+    if not _DECADE_NUMBER.fullmatch(match[0]) or before.isalnum() or before == "_":
+        return None
+    suffix = _DECADE_RU.match(text, match.end())
+    if suffix is None and (english := _DECADE_EN.match(text, match.end())) and (
+        _DECADE_CONTEXT.search(gap) or (
+            _DECADE_EQUIPMENT_CONTEXT.search(gap) and _DECADE_EQUIPMENT.match(text, english.end())
+        )
+    ):
+        suffix = english
+    if suffix and not (_UNIT_CHAIN.match(text, suffix.end()) or _UNIT_POWER.match(text, suffix.end())):
+        return suffix.end()
+    return None
+
+
 def technical_values(text):
     """Return ordered numeric lexemes with their nearby operators and units."""
-    text = normalize_numeric_notation(text).translate(_PRINTED_NUMBERS)
+    text = expand_clock_hours(normalize_numeric_notation(text)).translate(_PRINTED_NUMBERS)
+    dates = named_dates(text)
+    amp_heading = _AMP_SECTION.fullmatch(text)
     values = []
     end = 0
+    range_start = ""
     for match in _NUMBER.finditer(text):
         # Unit names containing numeric superscripts may be included in the unit.
         if match.start() < end:
+            continue
+        if match.start() in dates:
+            iso, end = dates[match.start()]
+            values.append(["", "", "", (iso, ""), ("date",)])
+            range_start = ""
             continue
         gap = text[end:match.start()]
         sign = comparison = ""
@@ -232,15 +303,28 @@ def technical_values(text):
             if unary:
                 sign = unary[1].replace("−", "-")
                 gap = gap[:unary.start()]
-            comp = _COMPARISON.search(gap)
-            if comp:
-                comparison = _COMPARATORS.get(comp[1], comp[1])
-                gap = gap[:comp.start()]
-            elif phrase := _PHRASE_COMPARISON.search(gap):
-                comparison = _PHRASES[" ".join(phrase[1].lower().split())]
-                gap = gap[:phrase.start()]
-            link = _LINKS.get(gap.strip().lower(), "") if values else ""
-        if _NUMBER_LABEL.search(gap) and _WITH_PREPOSITION.match(text, match.end()):
+            connector = " ".join(gap.lower().split())
+            if connector in _RANGE_END.get(range_start, ()):
+                link = "range"
+            else:
+                comp = _COMPARISON.search(gap)
+                if comp:
+                    comparison = _COMPARATORS.get(comp[1], comp[1])
+                    gap = gap[:comp.start()]
+                elif phrase := _PHRASE_COMPARISON.search(gap):
+                    comparison = _PHRASES[" ".join(phrase[1].lower().split())]
+                    gap = gap[:phrase.start()]
+                link = _LINKS.get(gap.strip().lower(), "") if values else ""
+        decade_end = None if sign or comparison or link else _calendar_decade(text, match, gap)
+        if decade_end is not None:
+            unit, end = ("decade",), decade_end
+        elif amp_heading:
+            # A numbered heading for amplifier effects is not a current rating.
+            unit, end = None, match.end()
+        elif _WITH_PREPOSITION.match(text, match.end()) and (
+            _NUMBER_LABEL.search(gap)
+            or _NUMBERED_ID.search(text, max(0, match.start() - 4), match.end())
+        ):
             # In 'step 5 with the cable ...' the Russian '5 с отключённым
             # кабелем' follows an identifier, not a duration.
             unit, end = None, match.end()
@@ -257,12 +341,16 @@ def technical_values(text):
         if bound := _POSTFIX_COMPARISON.match(text, end):
             postfix = _POSTFIX[" ".join(bound[1].lower().split())]
             end = bound.end()
-        elif unit and unit[0] not in _TIME_UNITS and (bound := _UNIT_BOUND.match(text, end)):
+        elif unit and unit[0] not in _NO_UNIT_BOUNDS and (bound := _UNIT_BOUND.match(text, end)):
             postfix = "≤" if bound[1].lower().startswith("max") else "≥"
             end = bound.end()
         if postfix:
             comparison = comparison + "/" + postfix if comparison and comparison != postfix else postfix
         values.append([link, comparison, sign, _number(match), unit])
+        if range := _RANGE_START.search(gap):
+            range_start = range[1].lower()
+        elif link != "×":
+            range_start = ""
 
     for left, right in zip(values, values[1:]):
         if right[0] == "range":
@@ -275,4 +363,8 @@ def technical_values(text):
 
 
 def preserves_technical_values(source, target):
-    return technical_values(source) == technical_values(target)
+    return (
+        technical_values(source) == technical_values(target)
+        and date_layouts(source) == date_layouts(target)
+        and _NUMBERED_ID.findall(source) == _NUMBERED_ID.findall(target)
+    )
